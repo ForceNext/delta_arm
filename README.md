@@ -115,7 +115,10 @@ ros2 topic pub -r 20 /delta_arm/target_xyz geometry_msgs/msg/Point "{x: 0.0, y: 
 | `z_min` / `z_max` | **`138.0` / `300.0`** | z 范围守卫（mm，**z 向下为正**）：**规定 z ∈ [138, 300]**，超出即丢弃目标。`-p z_min:=…` / `-p z_max:=…` 可改 |
 | `cpu_affinity` | **`3`** | 节点绑定的 CPU 核（`delta_bottom` 的实时线程在 **CPU 4**，两者分开）；`-1` = 不绑定。若想用 `taskset`，请设 `-p cpu_affinity:=-1` |
 | `radius_max` | **`150.0`** | 末端 **xy 圆形边界**（mm）：`r=√(x²+y²) ≤ radius_max`，超出即丢弃；`<=0` 关闭。`-p radius_max:=…` 可改 |
-| `topic_rate_hz` | `50.0` | 状态话题（JointState / actual_xyz）的发布频率；**目标收到即下发，不做末端插值** |
+| `topic_rate_hz` | `50.0` | 状态话题（JointState / actual_xyz）的发布频率；实际下发由 `interp_rate_hz` 的插值定时器决定 |
+| `interp_rate_hz` | **`100.0`** | 关节空间插值/写共享内存的频率（Hz）；`<1` 回落到 100 |
+| `interp_time` | **`0.033`** | 每个新目标从当前角度线性走到目标的时间（秒），默认≈手柄 30 Hz 的周期；`0` = 不做时间插值（仍受 `max_joint_speed` 限速） |
+| `max_joint_speed` | **`90.0`** | 插值最大关节速度（deg/s），防止 home/大跳变时冲太快；`<=0` 不限速。默认 90 低于驱动器 `50×6÷3=100°/s` 的上限 |
 | `reach_tol_mm` | 1.0 | 关节角被夹取后回代正解，与请求点偏差超过该值即判定"超出可达空间"并丢弃目标 |
 | `xyz_topic` | `/delta_arm/target_xyz` | 目标点话题（`geometry_msgs/Point`） |
 | `joint_state_topic` | `/delta_arm/joint_states` | 输出：关节角（`sensor_msgs/JointState`，弧度） |
@@ -154,11 +157,11 @@ python3 ros2_ws/src/Kinematics/scripts/xbox_teleop.py --selftest # 只验证映�
 `rate_hz`(30) `dry_run`(false)。手柄读数可用 `python3 delta_bottom/tools/xbox_test.py --text` 核对。
 
 要点：
-- **逆解输出就是共享内存里的 `theta`（关节角，度）**，减速比/方向/零位偏置都由底层按 `hardware_config.yaml` 处理，本节点不做这些换算；
+- **逆解输出仍是关节角**，但共享内存里的 `theta` 是**插值后的当前目标**（`interp_time`/`interp_rate_hz` 决定）；减速比/方向/零位偏置仍由底层按 `hardware_config.yaml` 处理，本节点不做这些换算；
 - **坐标/角度约定**：`z` 向上为正（动平台在基座下方为负）；`θ=0` = 上臂水平朝外，`θ>0` 下压；三臂方位角 0°/120°/240°；
 - **不可达不写**：逆解失败（含"判别式合法但代回正解回不到原点"的假解）时保持上一次有效目标，只打限频告警；
 - **坐标约定**：`x` 指向 1 号臂，`y` 与它成右手系，**`z` 向下为正**（z=0 在肩关节轴线平面，动平台在下方 → z 为正值）；三臂方位角 0°/120°/240°；`θ=0` 上臂水平，`θ>0` 下压。
-- **只做"点对点"**：收到目标 → 四层守卫 → 逆解 → 直接下发（无末端插值）。要做轨迹/插值，请在上位机侧自己按固定周期发中间点（`ros2 topic pub -r 20 …` 或自写 publisher）。
+- **关节空间插值**：收到目标 → 四层守卫 → 逆解 → 按 `interp_time`（默认 0.033 s）在关节空间线性逼近，`interp_rate_hz`（默认 100 Hz）写共享内存；**不做笛卡尔 xyz 直线插值**。第一个目标仍直接到位，之后的新目标平滑过渡；`max_joint_speed`（默认 90°/s）限制 home/大跳变的速度。要完全恢复原来的直接跳变，需同时设 `interp_time:=0` 和 `max_joint_speed:=0`（只设前者仍受 90°/s 限速）。
 - **末端活动范围**（关节 `[-25,70]` + `z ∈ [138,300]` 时的最大半径 `r=√(x²+y²)`）：
   `z=180 → 49.5mm`、`z=200 → 84.5mm`、`z=220 → 140.5mm`、`z=240 → 188.5mm`、`z=260 → 180mm`、`z=280 → 169mm`、`z=300 → 155.5mm`。
   超出由"关节限幅 + 回代校验"拒绝（不是静默夹取）。
@@ -212,6 +215,8 @@ struct ArmStatus {           // 底层 → 上位机
 | --- | --- |
 | `probe_bus.py` | 总线探测/排障：地址扫描、成功率、只听不发、`--raw` 注入任意帧（内置模式只发 `04H` 读，不会让电机动作） |
 | `read_angles.py` | **只读**打印三台角度：自动选数据源（底层在跑读共享内存，没跑则直连串口）、CRC 校验 + 重试、应用 `joint.dir`；`--capture/--ref` 显示相对角度、`--json` 纯 JSON、`--dev` 指定串口 |
+| `read_pid.py` | **只读**三台驱动器的 PID：`04H` 读 `0x25` 电流环（4 个 float）、`0x26` 速度环 / `0x27` 位置环（各 3 个 uint32），CRC 校验 + 重试；表格或 `--json`，`--axis`/`--loop`/`--raw` 可选 |
+| `set_pid.py` | **设置 PID**：位置环 `10H 0x63` / 速度环 `10H 0x73`（P/I/D 各 uint32），写后自动读回校验；`--dry-run` 预览、`--save` 保存掉电不丢失、`--restore` 从备份恢复；自动备份旧值 + 坏帧重试 |
 | `set_angle.py` | 向共享内存写三个关节角（`--idle` 置空闲、`--unit joint\|motor`、`--hint-jump` 只提示）；底层没在运行时拒绝写入 |
 | `xbox_test.py` | **Xbox 手柄测试**（pygame）：图形窗口显示摇杆/扳机进度条、按键方块、十字键九宫格；`--text` 无显示器模式、`--rumble` 震动、`--shot a.png` 存一帧 |
 | `calib_offset.py` | **关节零位偏置标定**：按"当前姿态 → 指定关节角"算出 `joint.offset`（`--write` 写回配置、`--counts` 可离线算） |
@@ -223,6 +228,10 @@ struct ArmStatus {           // 底层 → 上位机
 cd delta_bottom
 python3 tools/probe_bus.py --baud 256000 --addr 1-3 --trials 5   # 三台是否都在线
 python3 tools/read_angles.py                                     # 当前角度
+python3 tools/read_pid.py                                        # 三台 PID（0x25/0x26/0x27）
+python3 tools/set_pid.py --show                                  # 看当前 PID
+python3 tools/set_pid.py --axis 1 --loop position 900 30 320      # 试调（不保存）
+python3 tools/set_pid.py --axis 1 --loop position 900 30 320 --save  # 确认后保存
 python3 tools/set_angle.py 5 0 0                                 # 下发关节角（写入即生效）
 python3 tools/set_angle.py --idle                                # 置空闲
 python3 tools/set_zero.py                                        # 以当前位置为零点

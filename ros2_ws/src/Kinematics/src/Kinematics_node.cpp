@@ -6,13 +6,15 @@
  *   /delta_arm/target_xyz (geometry_msgs/Point)          ← 目标点
  *        → 守卫：z 范围 / xy 圆形边界 / 关节限幅 / 夹取后回代校验
  *        → DeltaKinematics::inverse()                    （xyz mm → 关节角 deg）
+ *        → 关节空间线性插值（interp_rate_hz 默认 100 Hz，interp_time 默认 0.033 s）
  *        → ShmClient::writeCommand(mode=1)               （共享内存 /delta_arm）
  *        → delta_bottom：限幅 → 减 offset → × dir → × 减速比 → 0xF2 下发
  *   同时按 topic_rate_hz 发布 /delta_arm/joint_states (JointState, 弧度) 与
  *   /delta_arm/actual_xyz (Point, mm)。
  *
  * 说明：
- *   - 收到目标**直接下发**（不做末端插值）；
+ *   - 收到目标不再直接跳变：先在**关节空间**线性逼近（默认 100 Hz），再写共享内存；
+ *     不做笛卡尔（xyz）直线插值；
  *   - 节点默认绑在 CPU 3（delta_bottom 的 4 ms 实时线程在 CPU 4）；
  *   - delta_bottom 每次启动都会清零共享内存，所以「先起底层，再起本节点/开始发目标」；
  *   - theta 是**关节角**，底层 `joint.offset` 决定"哪个物理姿态对应哪个角度"，两边必须一致。
@@ -96,6 +98,17 @@ public:
       topic_rate_hz_ = 50.0;
     }
 
+    // —— 关节空间插值：把 30 Hz 手柄台阶变成 100 Hz 平滑目标 ——
+    interp_rate_hz_ = this->declare_parameter("interp_rate_hz", 100.0);
+    if (interp_rate_hz_ < 1.0) {
+      interp_rate_hz_ = 100.0;
+    }
+    interp_time_ = this->declare_parameter("interp_time", 0.033);
+    if (interp_time_ < 0.0) {
+      interp_time_ = 0.033;
+    }
+    max_joint_speed_ = this->declare_parameter("max_joint_speed", 90.0);
+
     RCLCPP_INFO(
       this->get_logger(), "geometry: d1=%.1f L1=%.1f L2=%.1f d2=%.1f mm", d1, L1, L2, d2);
     RCLCPP_INFO(
@@ -111,6 +124,10 @@ public:
       RCLCPP_INFO(this->get_logger(), "末端圆形边界: 未启用（radius_max<=0）");
     }
     RCLCPP_INFO(this->get_logger(), "状态发布: %.0f Hz（-p topic_rate_hz 可改）", topic_rate_hz_);
+    RCLCPP_INFO(
+      this->get_logger(), "关节插值: %.0f Hz，interp_time=%.3f s，max_joint_speed=%.0f deg/s%s",
+      interp_rate_hz_, interp_time_, max_joint_speed_,
+      max_joint_speed_ > 0.0 ? "" : "（未限速）");
 
     shm_ = std::make_unique<delta_arm::ShmClient>(shm_name_, sem_key_);
     if (!shm_->connect()) {
@@ -137,6 +154,13 @@ public:
     timer_ = this->create_wall_timer(
       std::chrono::duration_cast<std::chrono::nanoseconds>(period),
       std::bind(&KinematicsNode::onTimer, this));
+
+    // 关节插值 + 写共享内存（默认 100 Hz）
+    const auto interp_period = std::chrono::duration<double>(1.0 / interp_rate_hz_);
+    interp_timer_ = this->create_wall_timer(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(interp_period),
+      std::bind(&KinematicsNode::onInterpTick, this));
+    last_interp_time_ = this->now();
   }
 
   ~KinematicsNode() override
@@ -221,25 +245,66 @@ private:
       }
     }
 
-    // ⑤ 写共享内存（底层每 4 ms 取一次最新值）
-    if (!dry_run_ && shm_ && shm_->connected()) {
-      if (!shm_->writeCommand(1, th)) {
-        RCLCPP_ERROR_THROTTLE(
-          this->get_logger(), *this->get_clock(), 2000, "写共享内存失败（信号量/映射异常）");
+    // ⑤ 更新插值目标：实际下发由 onInterpTick() 按 interp_rate_hz 推进
+    const rclcpp::Time now = this->now();
+    if (!have_th_) {
+      // 第一个目标不做插值：保持原来"首帧直接到位"的行为，
+      // 避免从节点里未知的 0 位形慢慢扫过去。
+      for (int i = 0; i < 3; ++i) {
+        cur_th_[i] = th[i];
       }
+      last_interp_time_ = now;
     }
-
     for (int i = 0; i < 3; ++i) {
-      last_th_[i] = th[i];
+      target_th_[i] = th[i];
+      seg_start_[i] = cur_th_[i];
     }
+    seg_t0_ = now;
     have_th_ = true;
-    last_msg_time_ = this->now();
+    last_msg_time_ = now;
     idle_sent_ = false;
 
     RCLCPP_INFO_THROTTLE(
       this->get_logger(), *this->get_clock(), 1000,
       "cmd xyz(%.2f, %.2f, %.2f) → θ(%.2f, %.2f, %.2f) deg%s", x, y, z, th[0], th[1], th[2],
       dry_run_ ? "  [dry-run]" : "");
+  }
+
+  // ---------- 100 Hz 关节空间插值：cur 线性逼近 target，并写共享内存 ----------
+  void onInterpTick()
+  {
+    if (!have_th_) {
+      return;
+    }
+
+    const rclcpp::Time now = this->now();
+    double dt = (now - last_interp_time_).seconds();
+    last_interp_time_ = now;
+    if (!(dt > 0.0) || dt > 0.05) {          // 定时器抖动/首次
+      dt = 1.0 / interp_rate_hz_;
+    }
+
+    // 线性段：从收到目标时刻起 interp_time 秒内走到目标；超时后保持
+    double u = 1.0;
+    if (interp_time_ > 1e-6) {
+      u = (now - seg_t0_).seconds() / interp_time_;
+      u = std::clamp(u, 0.0, 1.0);
+    }
+
+    const double max_step = max_joint_speed_ > 0.0 ? max_joint_speed_ * dt : 1e9;
+    for (int i = 0; i < 3; ++i) {
+      const double desired = seg_start_[i] + (target_th_[i] - seg_start_[i]) * u;
+      double delta = desired - cur_th_[i];
+      delta = std::clamp(delta, -max_step, max_step);
+      cur_th_[i] += delta;
+    }
+
+    if (!dry_run_ && shm_ && shm_->connected()) {
+      if (!shm_->writeCommand(1, cur_th_)) {
+        RCLCPP_ERROR_THROTTLE(
+          this->get_logger(), *this->get_clock(), 2000, "写共享内存失败（信号量/映射异常）");
+      }
+    }
   }
 
   // ---------- 定时器：发布状态 + 超时置空闲 ----------
@@ -268,14 +333,14 @@ private:
     js.velocity.resize(3, 0.0);
     js.effort.resize(3, 0.0);
     for (int i = 0; i < 3; ++i) {
-      js.position[i] = last_th_[i] * M_PI / 180.0;
+      js.position[i] = cur_th_[i] * M_PI / 180.0;
     }
     js_pub_->publish(js);
 
     // ② 夹取后正解的实际落点
     geometry_msgs::msg::Point p;
     double f[3] = {0.0, 0.0, 0.0};
-    if (ik_->forward(last_th_, f)) {
+    if (ik_->forward(cur_th_, f)) {
       p.x = f[0];
       p.y = f[1];
       p.z = f[2];
@@ -291,6 +356,7 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr js_pub_;
   rclcpp::Publisher<geometry_msgs::msg::Point>::SharedPtr actual_pub_;
   rclcpp::TimerBase::SharedPtr timer_;
+  rclcpp::TimerBase::SharedPtr interp_timer_;
 
   std::vector<double> jmin_, jmax_;
   std::string topic_, js_topic_, actual_topic_, shm_name_;
@@ -310,9 +376,18 @@ private:
   double radius_max_ = 150.0;
   double reach_tol_ = 1.0;
 
-  // 最近一次下发的角度（供状态话题）
-  double last_th_[3] = {0.0, 0.0, 0.0};
+  // 插值状态：target = 逆解后的最终目标，cur = 实际写共享内存/发布的角度
+  double target_th_[3] = {0.0, 0.0, 0.0};
+  double cur_th_[3] = {0.0, 0.0, 0.0};
+  double seg_start_[3] = {0.0, 0.0, 0.0};
+  rclcpp::Time seg_t0_;
+  rclcpp::Time last_interp_time_;
   bool have_th_ = false;
+
+  // 插值参数
+  double interp_rate_hz_ = 100.0;
+  double interp_time_ = 0.033;
+  double max_joint_speed_ = 90.0;
 };
 
 int main(int argc, char ** argv)

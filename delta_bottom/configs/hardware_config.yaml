@@ -5,19 +5,19 @@ serial:
 motors:
   - addr: 1
     name: "motor_1"
-    speed_rpm: 35
+    speed_rpm: 50
     accel: 5
     microstep: 16
 
   - addr: 2
     name: "motor_2"
-    speed_rpm: 35
+    speed_rpm: 50
     accel: 5
     microstep: 16
 
   - addr: 3
     name: "motor_3"
-    speed_rpm: 35
+    speed_rpm: 50
     accel: 5
     microstep: 16
 
@@ -29,7 +29,7 @@ joint:
     - [-1,-1,-1] #每个关节的正方向系数（+1/-1），用于匹配机械安装方向
 
   offset:
-    - [149.1664062,35.1007812,129.1765625] #每轴关节零位偏置（度）：关节角 = 方向×计数/(51200/360)/减速比 + offset
+    - [149.0070313,34.6273438,129.5796875] #每轴关节零位偏置（度）：关节角 = 方向×计数/(51200/360)/减速比 + offset
 
   min_pos:
     - [-25,-25,-25] #三个主动臂最小角度
