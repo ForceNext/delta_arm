@@ -71,6 +71,128 @@ def clamp_to_workspace(x, y, z, z_min, z_max, r_max):
     return x, y, z
 
 
+# ---------------------------------------------------------------------------
+# 可达性检查（与逆解节点同一套几何/限幅/自洽校验）
+#
+# 以前只按 z∈[138,300]、r≤150 夹取，但真正可达空间还受关节限幅 [-25°,70°] 约束：
+#   z=180 时 r 最大约 49.5mm，z=200 时约 84.5mm……（见 README）
+# 推到关节限位后继续推，手柄内部目标会继续往不可达区"积累"；回推时必须先把
+# 这段欠账走完，逆解节点才开始接受新目标 → 表现就是"回推一会儿才开始动"。
+# 这里每步先检查可达性，不可达就二分逼近边界、绝不把 cur 留在不可达区。
+# ---------------------------------------------------------------------------
+class DeltaKinematics:
+    """Delta 闭式正/逆解（与 Kinematics_ik.cpp 一致，含 FK(IK) 自洽校验）。"""
+
+    def __init__(self, d1=115.0, L1=150.0, L2=292.0, d2=40.0):
+        self.d1 = float(d1)
+        self.L1 = float(L1)
+        self.L2 = float(L2)
+        self.d2 = float(d2)
+
+    def forward(self, theta_deg):
+        """关节角(度) → 末端 (x, y, z)，z 向下为正。返回 (ok, xyz)。"""
+        d1, L1, L2, d2 = self.d1, self.L1, self.L2, self.d2
+        P = []
+        for i in range(3):
+            phi = i * 120.0 * math.pi / 180.0
+            th = theta_deg[i] * math.pi / 180.0
+            rr = (d1 - d2) + L1 * math.cos(th)
+            P.append((rr * math.cos(phi), rr * math.sin(phi), -L1 * math.sin(th)))
+        dx, dy, dz = P[1][0] - P[0][0], P[1][1] - P[0][1], P[1][2] - P[0][2]
+        ex, ey, ez = P[2][0] - P[0][0], P[2][1] - P[0][1], P[2][2] - P[0][2]
+        f = 0.5 * (sum(v * v for v in P[1]) - sum(v * v for v in P[0]))
+        g = 0.5 * (sum(v * v for v in P[2]) - sum(v * v for v in P[0]))
+        D = dx * ey - dy * ex
+        if abs(D) < 1e-9:
+            return False, (0.0, 0.0, 0.0)
+        xa = (f * ey - g * dy) / D
+        xb = (-dz * ey + ez * dy) / D
+        ya = (dx * g - ex * f) / D
+        yb = (-dx * ez + ex * dz) / D
+        Ax, Bx = xb, xa - P[0][0]
+        Ay, By = yb, ya - P[0][1]
+        A = Ax * Ax + Ay * Ay + 1.0
+        B = 2.0 * (Ax * Bx + Ay * By) - 2.0 * P[0][2]
+        C = Bx * Bx + By * By + P[0][2] * P[0][2] - L2 * L2
+        disc = B * B - 4.0 * A * C
+        if disc < 0.0:
+            return False, (0.0, 0.0, 0.0)
+        sq = math.sqrt(disc)
+        z1 = (-B + sq) / (2.0 * A)
+        z2 = (-B - sq) / (2.0 * A)
+        z = z1 if z1 < z2 else z2
+        return True, (xa + xb * z, ya + yb * z, -z)
+
+    def inverse(self, x, y, z_down):
+        """末端 (x,y,z 向下为正) → 关节角(度)。返回 (ok, th)。"""
+        d1, L1, L2, d2 = self.d1, self.L1, self.L2, self.d2
+        z = -z_down
+        th = [0.0, 0.0, 0.0]
+        for i in range(3):
+            phi = i * 120.0 * math.pi / 180.0
+            c, s = math.cos(phi), math.sin(phi)
+            Drad = x * c + y * s - (d1 - d2)
+            Dtan = -x * s + y * c
+            M = Drad * Drad + Dtan * Dtan + z * z + L1 * L1 - L2 * L2
+            Rh = math.hypot(Drad, z)
+            if Rh < 1e-9:
+                return False, th
+            val = M / (2.0 * L1 * Rh)
+            if val < -1.0 or val > 1.0:
+                return False, th
+            th[i] = (math.atan2(-z, Drad) - math.acos(val)) * 180.0 / math.pi
+        # 与节点一致：代回正解必须回到原点（0.5 mm），否则是假解
+        ok, back = self.forward(th)
+        if not ok:
+            return False, th
+        err = math.sqrt((back[0] - x) ** 2 + (back[1] - y) ** 2 + (back[2] - z_down) ** 2)
+        if err > 0.5:
+            return False, th
+        return True, th
+
+
+def check_reachable(kin, x, y, z, jmin, jmax, z_min, z_max, r_max):
+    """目标是否在真正可达的工作空间内（与逆解节点守卫对齐）。
+
+    返回 (ok, reason, theta_deg)。
+    """
+    if z < z_min - 1e-9 or z > z_max + 1e-9:
+        return False, f"z={z:.1f} 超出 [{z_min:.0f},{z_max:.0f}]", None
+    r = math.hypot(x, y)
+    if r_max > 0.0 and r > r_max + 1e-9:
+        return False, f"r={r:.1f} 超出 {r_max:.0f}", None
+    ok, th = kin.inverse(x, y, z)
+    if not ok:
+        return False, "逆解不可达/假解", None
+    for i in range(3):
+        if th[i] < jmin[i] - 1e-6:
+            return False, f"关节{i + 1} {th[i]:.2f}° < {jmin[i]:.1f}°", th
+        if th[i] > jmax[i] + 1e-6:
+            return False, f"关节{i + 1} {th[i]:.2f}° > {jmax[i]:.1f}°", th
+    return True, None, th
+
+
+def step_reachable(cur, vx, vy, vz, dt, kin, jmin, jmax, z_min, z_max, r_max):
+    """沿 (vx,vy,vz) 走一步；不可达时二分逼近可达边界。
+
+    返回 (new_xyz, blocked_reason)。blocked_reason 非 None 表示朝外走不动
+    （已经在边界上），调用方保持 cur 不动即可；绝不把目标留在不可达区。
+    """
+    if abs(vx) < 1e-12 and abs(vy) < 1e-12 and abs(vz) < 1e-12:
+        return cur, None
+    first_reason = None
+    for k in (1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125):
+        cand = [cur[0] + vx * dt * k, cur[1] + vy * dt * k, cur[2] + vz * dt * k]
+        cand = list(clamp_to_workspace(cand[0], cand[1], cand[2], z_min, z_max, r_max))
+        ok, reason, _ = check_reachable(
+            kin, cand[0], cand[1], cand[2], jmin, jmax, z_min, z_max, r_max)
+        if ok:
+            return cand, None
+        if first_reason is None:
+            first_reason = reason
+    return cur, first_reason
+
+
 def selftest():
     """验证映射方向（不需要手柄、不需要 ROS）"""
     ok = True
@@ -104,6 +226,57 @@ def selftest():
     x, y, z = clamp_to_workspace(300, 0, 250, DEF_Z_MIN, DEF_Z_MAX, DEF_R_MAX)
     chk(abs(math.hypot(x, y) - DEF_R_MAX) < 1e-6, f"半径被夹到 {math.hypot(x, y):.1f}")
 
+    # ---- 正/逆解（与逆解节点同一套公式）----
+    print("\nDelta 正/逆解：")
+    kin = DeltaKinematics(115.0, 150.0, 292.0, 40.0)
+    for thv, zexp in ((-25.0, 138.512), (0.0, 186.116), (20.625, 250.0), (35.0, 300.770)):
+        ok_fk, fk = kin.forward([thv, thv, thv])
+        chk(ok_fk and abs(fk[2] - zexp) < 0.01 and abs(fk[0]) < 1e-6 and abs(fk[1]) < 1e-6,
+            f"FK θ={thv:.3f}° → z={fk[2]:.3f}（期望 {zexp:.3f}）")
+    ok_ik, th = kin.inverse(0.0, 0.0, 250.0)
+    chk(ok_ik and abs(th[0] - 20.625) < 1e-3, f"IK (0,0,250) → θ={th[0]:.3f}°")
+    ok_ik, th = kin.inverse(0.0, 0.0, 200.0)
+    chk(ok_ik and abs(th[0] - 5.04) < 0.05, f"IK (0,0,200) → θ={th[0]:.3f}°")
+
+    # ---- 可达性（关键：以前只夹 z/r，导致目标在不可达区积累）----
+    print("\n可达性检查：")
+    jmin, jmax = [-25.0] * 3, [70.0] * 3
+    reach_cases = [
+        ((0.0, 0.0, 250.0), True, "中心 (0,0,250)"),
+        ((0.0, 150.0, 250.0), True, "z=250 r=150（可达）"),
+        ((0.0, 40.0, 180.0), True, "z=180 r=40（可达）"),
+        ((0.0, 100.0, 180.0), False, "z=180 r=100（关节限位，不可达）"),
+        ((0.0, 150.0, 180.0), False, "z=180 r=150（不可达）"),
+        ((0.0, 0.0, 138.0), False, "z=138（低于 θ=-25° 限位）"),
+    ]
+    for (x, y, z), expect, desc in reach_cases:
+        ok_r, reason, _ = check_reachable(
+            kin, x, y, z, jmin, jmax, DEF_Z_MIN, DEF_Z_MAX, DEF_R_MAX)
+        chk(ok_r == expect, f"{desc}: 可达={ok_r}（{reason}）")
+
+    # 推到边界后回推必须立刻走（不能有"欠账"）
+    cur = [0.0, 0.0, 250.0]
+    for _ in range(300):                      # 朝 +y 推 10 秒，撞到 r=150 边界
+        cur, _ = step_reachable(cur, 0.0, 30.0, 0.0, 1.0 / 30.0,
+                                kin, jmin, jmax, DEF_Z_MIN, DEF_Z_MAX, DEF_R_MAX)
+    r_at_edge = math.hypot(cur[0], cur[1])
+    back, _ = step_reachable(cur, 0.0, -30.0, 0.0, 1.0 / 30.0,
+                             kin, jmin, jmax, DEF_Z_MIN, DEF_Z_MAX, DEF_R_MAX)
+    chk(abs(r_at_edge - 150.0) < 1.0 and math.hypot(back[0], back[1]) < r_at_edge - 0.1,
+        f"r=150 边界：推到 r={r_at_edge:.1f} 后回推 1 帧 → r={math.hypot(back[0], back[1]):.1f}")
+
+    # 关键场景：z=180 沿 +x 真实可达 r≈49.6（关节限位），旧逻辑会积累到 r=150
+    cur = [0.0, 0.0, 180.0]
+    for _ in range(300):
+        cur, _ = step_reachable(cur, 30.0, 0.0, 0.0, 1.0 / 30.0,
+                                kin, jmin, jmax, DEF_Z_MIN, DEF_Z_MAX, DEF_R_MAX)
+    r_joint = math.hypot(cur[0], cur[1])
+    back, _ = step_reachable(cur, -30.0, 0.0, 0.0, 1.0 / 30.0,
+                             kin, jmin, jmax, DEF_Z_MIN, DEF_Z_MAX, DEF_R_MAX)
+    chk(40.0 < r_joint < 55.0 and math.hypot(back[0], back[1]) < r_joint - 0.1,
+        f"z=180 关节限位边界：停在 r={r_joint:.1f}（旧逻辑会到 150），"
+        f"回推 1 帧 → r={math.hypot(back[0], back[1]):.1f}")
+
     print("\n全部通过 ✓" if ok else "\n存在失败 ✗")
     return 0 if ok else 1
 
@@ -133,6 +306,17 @@ def main():
             self.z_min = gp("z_min", DEF_Z_MIN).value
             self.z_max = gp("z_max", DEF_Z_MAX).value
             self.r_max = gp("radius_max", DEF_R_MAX).value
+            # 可达性检查：几何/关节限幅必须与逆解节点（Kinematics_node）一致
+            self.kin = DeltaKinematics(
+                gp("d1", 115.0).value, gp("L1", 150.0).value,
+                gp("L2", 292.0).value, gp("d2", 40.0).value)
+            jmin = list(gp("joint_min", [-25.0, -25.0, -25.0]).value)
+            jmax = list(gp("joint_max", [70.0, 70.0, 70.0]).value)
+            if len(jmin) != 3 or len(jmax) != 3:
+                self.get_logger().error("joint_min / joint_max 必须是 3 个数，改用 [-25, 70]")
+                jmin, jmax = [-25.0] * 3, [70.0] * 3
+            self.jmin = [float(v) for v in jmin]
+            self.jmax = [float(v) for v in jmax]
             self.home = (gp("home_x", DEF_HOME[0]).value,
                          gp("home_y", DEF_HOME[1]).value,
                          gp("home_z", DEF_HOME[2]).value)
@@ -163,6 +347,15 @@ def main():
                 f"工作空间: z∈[{self.z_min:.0f}, {self.z_max:.0f}] mm, r≤{self.r_max:.0f} mm | "
                 f"home=({self.home[0]:.1f}, {self.home[1]:.1f}, {self.home[2]:.1f})"
                 + ("  [dry-run]" if self.dry_run else ""))
+            self.get_logger().info(
+                f"可达性检查: d1={self.kin.d1:.0f} L1={self.kin.L1:.0f} "
+                f"L2={self.kin.L2:.0f} d2={self.kin.d2:.0f} mm, "
+                f"关节限幅 [{self.jmin[0]:.0f},{self.jmax[0]:.0f}]°（需与逆解节点一致）")
+            ok_home, why_home, _ = check_reachable(
+                self.kin, self.home[0], self.home[1], self.home[2],
+                self.jmin, self.jmax, self.z_min, self.z_max, self.r_max)
+            if not ok_home:
+                self.get_logger().warn(f"home 目标不可达（{why_home}），请检查几何/限幅参数")
             self.create_timer(1.0 / self.rate_hz, self.on_tick)
 
         # ---------- 手柄 ----------
@@ -246,17 +439,23 @@ def main():
             if scale != 1.0:
                 vx, vy, vz = vx * scale, vy * scale, vz * scale
 
-            # 积分（+ 限幅）
-            self.cur[0] += vx * dt
-            self.cur[1] += vy * dt
-            self.cur[2] += vz * dt
-            self.cur[0], self.cur[1], self.cur[2] = clamp_to_workspace(
-                self.cur[0], self.cur[1], self.cur[2], self.z_min, self.z_max, self.r_max)
+            # 积分 + 可达性检查：不可达时二分逼近边界，绝不把 cur 留在不可达区
+            # （以前只夹 z/r，目标会在关节限位外的“不可达区”积累，回推要先把欠账走完）
+            new_cur, blocked = step_reachable(
+                self.cur, vx, vy, vz, dt, self.kin, self.jmin, self.jmax,
+                self.z_min, self.z_max, self.r_max)
+            if blocked is not None:
+                self.get_logger().warn(
+                    f"已到可达空间边界（{blocked}），目标停住；往回推即可",
+                    throttle_duration_sec=1.0)
+            self.cur = new_cur
 
             if self.dry_run:
                 self.get_logger().info(
-                    f"[dry-run] stick=({lx:+.2f},{ly:+.2f},{ry:+.2f}) v=({vx:+.1f},{vy:+.1f},{vz:+.1f}) "
-                    f"→ xyz=({self.cur[0]:.2f}, {self.cur[1]:.2f}, {self.cur[2]:.2f})",
+                    f"[dry-run] stick=({lx:+.2f},{ly:+.2f},{ry:+.2f}) "
+                    f"v=({vx:+.1f},{vy:+.1f},{vz:+.1f}) "
+                    f"→ xyz=({self.cur[0]:.2f}, {self.cur[1]:.2f}, {self.cur[2]:.2f})"
+                    + (f"  [blocked: {blocked}]" if blocked else ""),
                     throttle_duration_sec=0.5)
                 return
             self._publish()

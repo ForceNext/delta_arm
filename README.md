@@ -138,7 +138,7 @@ ros2 run Kinematics kinematics_node --ros-args -p dry_run:=true -p L2:=290.0
 ```bash
 ros2 run Kinematics xbox_teleop                                  # 30 Hz 发布到 /delta_arm/target_xyz
 ros2 run Kinematics xbox_teleop --ros-args -p dry_run:=true      # 只看摇杆读数，不发布
-python3 ros2_ws/src/Kinematics/scripts/xbox_teleop.py --selftest # 只验证映射方向（不需要手柄/ROS）
+python3 ros2_ws/src/Kinematics/scripts/xbox_teleop.py --selftest # 验证映射方向/正逆解/可达性（不需要手柄/ROS）
 ```
 
 | 输入 | 作用 |
@@ -155,16 +155,18 @@ python3 ros2_ws/src/Kinematics/scripts/xbox_teleop.py --selftest # 只验证映�
 参数：`max_speed_xy`(30 mm/s) `max_speed_z`(20 mm/s) `deadzone`(0.08，带平方曲线)
 `z_min/z_max`(138/300) `radius_max`(150) `home_x/home_y/home_z` `axis_lx/axis_ly/axis_ry`(默认 0/1/4)
 `rate_hz`(30) `dry_run`(false)。手柄读数可用 `python3 delta_bottom/tools/xbox_test.py --text` 核对。
+可达性检查参数：`d1/L1/L2/d2`(115/150/292/40) `joint_min/joint_max`(默认 [-25,70]，**必须与逆解节点一致**)。
 
 要点：
 - **逆解输出仍是关节角**，但共享内存里的 `theta` 是**插值后的当前目标**（`interp_time`/`interp_rate_hz` 决定）；减速比/方向/零位偏置仍由底层按 `hardware_config.yaml` 处理，本节点不做这些换算；
 - **坐标/角度约定**：`z` 向上为正（动平台在基座下方为负）；`θ=0` = 上臂水平朝外，`θ>0` 下压；三臂方位角 0°/120°/240°；
 - **不可达不写**：逆解失败（含"判别式合法但代回正解回不到原点"的假解）时保持上一次有效目标，只打限频告警；
+- **手柄目标可达性防积累**：`xbox_teleop` 每步都做正/逆解 + 关节限幅检查（与节点同一套几何/限幅参数），目标只在真正可达时前进；推到真实边界（例如 z=180 时沿 +x 的 r≈49.6mm、沿 +y 约 60.6mm）会二分逼近后停住并打限频告警，**往回推立即响应**。旧逻辑只夹 z/r，推到关节限位后继续推会让内部目标在不可达区继续积累，回推要先把这段"欠账"走完——表现就是"回推一会儿才开始动"；
 - **坐标约定**：`x` 指向 1 号臂，`y` 与它成右手系，**`z` 向下为正**（z=0 在肩关节轴线平面，动平台在下方 → z 为正值）；三臂方位角 0°/120°/240°；`θ=0` 上臂水平，`θ>0` 下压。
 - **关节空间插值**：收到目标 → 四层守卫 → 逆解 → 按 `interp_time`（默认 0.033 s）在关节空间线性逼近，`interp_rate_hz`（默认 100 Hz）写共享内存；**不做笛卡尔 xyz 直线插值**。第一个目标仍直接到位，之后的新目标平滑过渡；`max_joint_speed`（默认 90°/s）限制 home/大跳变的速度。要完全恢复原来的直接跳变，需同时设 `interp_time:=0` 和 `max_joint_speed:=0`（只设前者仍受 90°/s 限速）。
-- **末端活动范围**（关节 `[-25,70]` + `z ∈ [138,300]` 时的最大半径 `r=√(x²+y²)`）：
+- **末端活动范围**（关节 `[-25,70]` + `z ∈ [138,300]` 时，沿 **+x（1 号臂方向）** 的半径上限，保守值）：
   `z=180 → 49.5mm`、`z=200 → 84.5mm`、`z=220 → 140.5mm`、`z=240 → 188.5mm`、`z=260 → 180mm`、`z=280 → 169mm`、`z=300 → 155.5mm`。
-  超出由"关节限幅 + 回代校验"拒绝（不是静默夹取）。
+  实际可达边界随方位角变化（三臂 120° 对称；如 z=180 沿 +y 约 60.6mm），以节点 IK + 关节限幅守卫为准；超出即拒绝（不是静默夹取）。
 - **工作空间守卫**（三层）：① IK 自洽校验（代回正解必须回到请求点）；② 关节角限幅后**再回代正解**，若到不了请求点（偏差 > `reach_tol_mm`）就丢弃——避免"夹过的角度"变成另一个错误落点；③ **z 范围**（规定 `z ∈ [138, 300]`，mm，向下为正）与 **xy 圆形边界**（`r=√(x²+y²) ≤ 150 mm`）两道平面/柱面守卫，超出即丢弃。启动日志会打印参考点，例如 `z(θ=-25°)=138.512  z(θ=0°)=186.116  z(θ=+35°)=300.770 mm`；
 - **零点一致性**：`θ` 与底层 `joint.offset` 是同一套坐标，标定见 `tools/calib_offset.py`。
 
