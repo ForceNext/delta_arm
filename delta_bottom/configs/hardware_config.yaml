@@ -1,5 +1,5 @@
 serial:
-  port: "/dev/ttyACM0"
+  ports: ["/dev/ttyACM0", "/dev/ttyACM1", "/dev/ttyACM2"]  # 按地址 1、2、3 排列
   baudrate: 256000
 
 motors:

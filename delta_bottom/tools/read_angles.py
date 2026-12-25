@@ -40,12 +40,12 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import motor_ports as mp
 import probe_bus as pb                      # noqa: E402  （复用建帧/波特率设置）
 import set_angle as sa                      # noqa: E402  （复用共享内存/信号量封装）
 
 DEG2CNT = 51200.0 / 360.0                   # 51200 计数 = 一圈
 REF_FILE = os.path.join(HERE, ".angle_ref.json")
-DEV = "/dev/ttyACM0"      # 可用 --dev 指定，如 /dev/ttyACM1、/dev/ttyUSB0
 BAUD = 256000
 
 
@@ -113,27 +113,12 @@ def read_from_shm():
 # 数据来源 2：底层没跑 → 直连串口读 0x2A
 # ---------------------------------------------------------------------------
 def read_from_serial(trials=5, dev=None):
-    fd = os.open(dev or DEV, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    paths = mp.devices((1, 2, 3), dev)
+    fds = mp.open_axes(paths, BAUD)
     try:
-        a = termios.tcgetattr(fd)
-        iflag, oflag, cflag, lflag, isp, osp, cc = a
-        cflag = (cflag & ~termios.CSIZE) | termios.CS8
-        cflag &= ~(termios.PARENB | termios.CSTOPB | termios.CRTSCTS)
-        cflag |= termios.CREAD | termios.CLOCAL
-        lflag &= ~(termios.ICANON | termios.ECHO | termios.ECHOE |
-                   termios.ECHONL | termios.ISIG)
-        iflag &= ~(termios.IXON | termios.IXOFF | termios.IXANY | termios.IGNBRK |
-                   termios.BRKINT | termios.PARMRK | termios.ISTRIP | termios.INLCR |
-                   termios.IGNCR | termios.ICRNL)
-        oflag &= ~(termios.OPOST | termios.ONLCR)
-        cc[termios.VMIN] = 0
-        cc[termios.VTIME] = 0
-        termios.tcsetattr(fd, termios.TCSANOW,
-                          [iflag, oflag, cflag, lflag, termios.B9600, termios.B9600, cc])
-        pb.set_baud(fd, BAUD)
-
         counts, online, notes = [], [], []
         for addr in (1, 2, 3):
+            fd = fds[addr]
             got, raw, bad = None, "", 0
             for _ in range(trials):
                 termios.tcflush(fd, termios.TCIFLUSH)
@@ -161,9 +146,9 @@ def read_from_serial(trials=5, dev=None):
             if got is None:
                 print(f"[警告] 地址 {addr} 读取失败（{bad} 次应答全部 CRC 校验失败或超时）：{raw}",
                       file=sys.stderr)
-        return counts, online, f"直连串口 {DEV} @ {BAUD}"
+        return counts, online, f"直连串口 {paths} @ {BAUD}"
     finally:
-        os.close(fd)
+        mp.close_axes(fds)
 
 
 # ---------------------------------------------------------------------------
@@ -190,7 +175,7 @@ def main():
     ap.add_argument("--ratio", type=float, nargs=3, metavar=("G1", "G2", "G3"),
                     help="覆盖减速比（默认读 hardware_config.yaml）")
     ap.add_argument("--json", action="store_true", help="以 JSON 输出")
-    ap.add_argument("--dev", default=None, help="串口设备，默认 /dev/ttyACM0")
+    ap.add_argument("--dev", default=None, help="指定共用串口，默认各轴使用 ACM0/1/2")
     args = ap.parse_args()
 
     if args.clear:

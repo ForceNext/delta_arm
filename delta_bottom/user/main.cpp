@@ -28,12 +28,12 @@ int main(int argc, char** argv)
 {
     printf_color(PrintColor::Green,"=====Hello, Delta Arm!=====\n");
     PeriodicTaskManager *taskManager = PeriodicTaskManager::get_instance();
-    // 读取线程配置（默认值：周期 5ms、绑定 CPU4、优先级 75）
-    float thread_t = 0.005f;
+    // 读取线程配置（默认值：周期 4ms、绑定 CPU4、优先级 75）
+    float thread_t = 0.004f;
     int cpu_id = 4;
     int thread_priority = 75;
 
-    std::string path = (argc > 1) ? argv[1] : "configs/thread_config.yaml";
+    std::string path = (argc > 2) ? argv[2] : "configs/thread_config.yaml";
     try
     {
         YAML::Node root = YAML::LoadFile(path);
@@ -52,7 +52,12 @@ int main(int argc, char** argv)
               << " cpu_id=" << cpu_id
               << " thread_priority=" << thread_priority << std::endl;
 
-    arm_drive_task = new ArmDriveTask(taskManager, thread_t, "ArmDriveTask", argc, argv);
+    try {
+        arm_drive_task = new ArmDriveTask(taskManager, thread_t, "ArmDriveTask", argc, argv);
+    } catch (const std::exception& e) {
+        std::cerr << "驱动启动失败：" << e.what() << "\n";
+        return 1;
+    }
     arm_drive_task->set_bind_cpu(cpu_id);
     arm_drive_task->set_sched_priority(thread_priority);
 

@@ -48,10 +48,10 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import motor_ports as mp
 import probe_bus as pb          # noqa: E402  建帧 / CRC / 任意波特率
 import set_angle as sa          # noqa: E402  共享内存（判断底层是否在跑）
 
-DEV = "/dev/ttyACM0"
 BAUD = 256000
 
 # (key, 中文名, 寄存器地址, 寄存器数, 解码格式, 字段名)
@@ -80,31 +80,6 @@ def bottom_alive():
         return b != a
     except Exception:
         return False
-
-
-def open_port(dev, baud):
-    """打开串口：原始模式 + 8N1 + 任意波特率，返回 fd"""
-    fd = os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-    a = termios.tcgetattr(fd)
-    iflag, oflag, cflag, lflag, isp, osp, cc = a
-    cflag = (cflag & ~termios.CSIZE) | termios.CS8
-    cflag &= ~(termios.PARENB | termios.CSTOPB | termios.CRTSCTS)
-    cflag |= termios.CREAD | termios.CLOCAL
-    lflag &= ~(termios.ICANON | termios.ECHO | termios.ECHOE |
-               termios.ECHONL | termios.ISIG)
-    iflag &= ~(termios.IXON | termios.IXOFF | termios.IXANY | termios.IGNBRK |
-               termios.BRKINT | termios.PARMRK | termios.ISTRIP | termios.INLCR |
-               termios.IGNCR | termios.ICRNL)
-    oflag &= ~(termios.OPOST | termios.ONLCR)
-    cc[termios.VMIN] = 0
-    cc[termios.VTIME] = 0
-    termios.tcsetattr(fd, termios.TCSANOW,
-                      [iflag, oflag, cflag, lflag, termios.B9600, termios.B9600, cc])
-    real_is, real_os = pb.set_baud(fd, baud)
-    if real_is != baud or real_os != baud:
-        print(f"[警告] 波特率 {baud} 未生效（回读 ispeed={real_is} ospeed={real_os}）",
-              file=sys.stderr)
-    return fd
 
 
 def drain(fd, quiet_s=0.003, max_s=0.03):
@@ -265,7 +240,7 @@ def main():
                     help="失败项的补读轮数（默认 3；每轮之间等 --pass-gap）")
     ap.add_argument("--pass-gap", type=float, default=5.0,
                     help="补读轮之间的等待（秒，默认 5）")
-    ap.add_argument("--dev", default=None, help="串口设备，默认 /dev/ttyACM0")
+    ap.add_argument("--dev", default=None, help="指定共用串口，默认各轴使用 ACM0/1/2")
     ap.add_argument("--baud", type=int, default=BAUD, help="波特率（默认 256000）")
     ap.add_argument("--json", action="store_true", help="以 JSON 输出（不打印表格）")
     ap.add_argument("--raw", action="store_true", help="表格里附带原始应答帧")
@@ -279,19 +254,18 @@ def main():
         return 1
 
     loops = [lp for lp in LOOPS if not args.loop or lp[0] in args.loop]
-    dev = args.dev or DEV
-
-    if not os.path.exists(dev):
-        print(f"[错误] 串口不存在: {dev}", file=sys.stderr)
+    try:
+        dev = mp.devices(axes, args.dev)
+    except ValueError as e:
+        print(e, file=sys.stderr)
         return 1
-
     if bottom_alive():
         print("[拒绝] delta_bottom 正在运行（共享内存 status.seq 在变化），串口被它占用。\n"
               "       请先停掉底层再读 PID（一根 RS485 只能有一个主站）。", file=sys.stderr)
         return 1
 
     try:
-        fd = open_port(dev, args.baud)
+        fds = mp.open_axes(dev, args.baud)
     except PermissionError:
         print(f"[错误] 没有权限打开 {dev}：把当前用户加入 dialout 组，或临时用 sudo 运行。",
               file=sys.stderr)
@@ -317,7 +291,7 @@ def main():
             for key, label, reg, count, fmt_str, fields in loops:
                 total_cnt += 1
                 data, raw, err, attempts = read_regs(
-                    fd, addr, reg, count, args.trials, args.window,
+                    fds[addr], addr, reg, count, args.trials, args.window,
                     retry_gap_s=args.gap,
                     max_wait_s=(args.max_wait if args.until_ok else 0.0))
                 raw_hex = raw.hex(" ").upper() if raw else ""
@@ -365,7 +339,7 @@ def main():
                         if item is None or item["ok"]:
                             continue
                         data, raw, err, attempts = read_regs(
-                            fd, addr, reg, count, args.trials, args.window,
+                            fds[addr], addr, reg, count, args.trials, args.window,
                             retry_gap_s=args.gap,
                             max_wait_s=(args.max_wait if args.until_ok else 0.0))
                         raw_hex = raw.hex(" ").upper() if raw else ""
@@ -392,7 +366,7 @@ def main():
                         axis_item["ok"] = all(li["ok"] for li in axis_item["loops"].values())
                         time.sleep(args.gap)
     finally:
-        os.close(fd)
+        mp.close_axes(fds)
 
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))

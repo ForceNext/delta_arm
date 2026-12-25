@@ -10,28 +10,23 @@
 //   false = 【电机角】，计数 = theta × 51200/360
 constexpr bool THETA_IS_JOINT_ANGLE = true;
 
-// 等待上电时每 PROBE_PERIOD 拍（5ms × 20 = 100ms）探一台，避免把循环堵住
-constexpr uint32_t PROBE_PERIOD = 20;
-
-// 连续"无应答"多少次后，专门探一次该电机是否还在线（每台被下发间隔约 15ms → 约 150ms）
-constexpr uint32_t TIMEOUT_BEFORE_PROBE = 10;
-
-// 判定掉线后，每 OFFLINE_REPROBE_PERIOD 拍（5ms × 200 = 1s）轮转重探一台离线电机
-constexpr uint32_t OFFLINE_REPROBE_PERIOD = 200;
-
 ArmDriveTask::ArmDriveTask(PeriodicTaskManager* taskManager, float period, std::string name,
                            int argc, char** argv)
     : PeriodicTask(taskManager, period, name),
-      port_(argc, argv),
-      master_(port_),
       hw_cfg_((argc > 1) ? argv[1] : "configs/hardware_config.yaml")
 {
-    master_.resp_timeout_ms = 20;   // 等应答首字节
-    // 帧内字节间隔：驱动器在电机运动/忙碌时回帧可能被拆成两段，
-    // 5ms 会把中间的正常停顿误判成超时，放宽到 12ms。
-    master_.byte_timeout_ms = 12;
-    // 发帧前要求总线静默 1ms，避免上一帧的尾巴被下一次事务当成应答
-    master_.idle_gap_ms = 1;
+    const auto serial = YAML::LoadFile(hw_cfg_)["serial"];
+    const auto paths = serial["ports"].as<std::vector<std::string>>();
+    const int baud = serial["baudrate"].as<int>();
+    if (paths.size() != 3 || paths[0] == paths[1] || paths[1] == paths[2] || paths[0] == paths[2])
+        throw std::runtime_error("serial.ports 需要三个不同的串口");
+    for (int i = 0; i < 3; ++i) {
+        if (!ports_[i].open(paths[i], baud))
+            throw std::runtime_error("无法打开电机串口 " + paths[i]);
+        masters_[i].resp_timeout_ms = 20;
+        masters_[i].byte_timeout_ms = 12;
+        masters_[i].idle_gap_ms = 1;
+    }
 
     int latency_target_fd = open("/dev/cpu_dma_latency", O_RDWR);
     if (latency_target_fd == -1) {
@@ -75,13 +70,14 @@ void ArmDriveTask::init()
     time_ctrl.start();
     cycle_ = 0;
     drives_ready_ = false;
-    offline_probe_tick_ = 0;
-    consec_timeout_[0] = consec_timeout_[1] = consec_timeout_[2] = 0;
-    clamp_state_[0] = clamp_state_[1] = clamp_state_[2] = 0;
-    next_motor_ = 1;
-    next_probe_ = 1;
-    probe_tick_ = 0;
-    last_rc_[0] = last_rc_[1] = last_rc_[2] = 0;
+    fault_ = stopping_ = in_flight_ = false;
+    generation_ = remaining_ = 0;
+    next_ = Job::Probe;
+    retry_at_ = {};
+    for (int i = 0; i < 3; ++i) {
+        clamp_state_[i] = 0;
+        MotorMapping::setOnline(i + 1, false);
+    }
 
     // 上下位机共享内存（每次启动清零）
     shm_.connect();
@@ -93,124 +89,102 @@ void ArmDriveTask::init()
     MotorMapping::loadJointDirs(hw_cfg_);     // joint.dir（每轴 +1/-1）
     MotorMapping::loadJointOffsets(hw_cfg_);  // joint.offset（每轴零位偏置，度）
     MotorMapping::loadMotionParams(hw_cfg_);  // motors[].speed_rpm / accel
-}
 
-// 首次下发前把驱动器准备好：探测 → 初始化（协议 Modbus + 细分 16）→ 使能。
-// 没使能/没切到通信位置模式时，位置指令不会让电机动作，所以这一步是必要的。
-bool ArmDriveTask::ensureDrivesReady()
-{
-    if (++probe_tick_ < PROBE_PERIOD) return false;   // 每 100ms 只探一台
-    probe_tick_ = 0;
-
-    const int id = next_probe_;
-    next_probe_ = (next_probe_ % 3) + 1;
-    if (!MotorMapping::isOnline(id) && MotorMapping::probeMotorRc(master_, id) == MB_RC_OK)
-        MotorMapping::setOnline(id, true);
-
-    if (!MotorMapping::allOnline()) return false;
-
-    for (int i = 1; i <= 3; ++i) {
-        if (!MotorMapping::initMotor(master_, i)) {
-            printf_color(PrintColor::Red, "[DriveTask] 电机 %d 初始化失败，稍后重试\n", i);
-            return false;
-        }
+    try {
+        for (int i = 0; i < 3; ++i)
+            workers_[i] = std::thread(&ArmDriveTask::worker, this, i);
+    } catch (...) {
+        stopWorkers();
+        throw;
     }
-    MotorMapping::enableMotors(master_);
-    drives_ready_ = true;
-    printf_color(PrintColor::Green, "[DriveTask] 三台在线、已初始化并使能，开始按共享内存角度下发\n");
-    return true;
 }
 
-void ArmDriveTask::noteResult(int id, int rc)
+void ArmDriveTask::worker(int i)
 {
-    const int i = id - 1;
+    const int id = i + 1;
+    auto& master = masters_[i];
+    uint64_t seen = 0;
+    std::unique_lock<std::mutex> lock(mutex_);
+    for (;;) {
+        wake_.wait(lock, [&] { return stopping_ || seen != generation_; });
+        if (stopping_) return;
+        seen = generation_;
+        const Job job = job_;
+        const uint32_t target = targets_[i];
+        lock.unlock();
 
-    if (rc != MB_RC_TIMEOUT) {
-        // 有应答就算活着（哪怕 CRC 错、从站异常码：说明通信链路是通的）
-        consec_timeout_[i] = 0;
+        // 串口收发期间不持锁，允许三路同时等待各自的应答。
+        int rc = MB_RC_OK;
+        switch (job) {
+        case Job::Probe:
+            rc = MotorMapping::probeMotorRc(master, id);
+            break;
+        case Job::Init:
+            if (!MotorMapping::initMotor(master, id)) rc = MB_RC_TIMEOUT;
+            break;
+        case Job::Enable:
+            if (!MotorMapping::setMotorEnable(master, id, true)) rc = MB_RC_TIMEOUT;
+            break;
+        case Job::Move:
+            rc = MotorMapping::moveAbsoluteRc(master, id, target, 0,
+                                              MotorMapping::motorAccel(i),
+                                              MotorMapping::motorSpeed(i));
+            break;
+        }
+
+        lock.lock();
+        results_[i] = rc;
+        --remaining_;
+    }
+}
+
+// 三路全部完成后，仅主线程更新在线标记和下一个阶段。
+void ArmDriveTask::finishBatch()
+{
+    in_flight_ = false;
+    bool ok = true;
+    for (int i = 0; i < 3; ++i) {
+        const bool success = results_[i] == MB_RC_OK;
+        MotorMapping::setOnline(i + 1, success);
+        if (!success && job_ != Job::Probe) {
+            printf_color(PrintColor::Red, "[DriveTask] 电机 %d %s失败：%s\n", i + 1,
+                         job_ == Job::Move ? "下发" : (job_ == Job::Init ? "初始化" : "使能"),
+                         job_ == Job::Move ? modbusRcName(results_[i]) : "未确认成功");
+        }
+        ok &= success;
+    }
+    if (!ok) {
+        drives_ready_ = false;
+        if (job_ == Job::Move) {
+            fault_ = true;
+            printf_color(PrintColor::Red, "[DriveTask] 三轴暂停下发，通信恢复后请先切换到 mode=0\n");
+        }
+        next_ = Job::Probe;
+        retry_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
         return;
     }
-
-    if (++consec_timeout_[i] < TIMEOUT_BEFORE_PROBE) return;
-
-    // 连续无应答达到阈值：专门探一次，确认是不是真掉线
-    const int prc = MotorMapping::probeMotorRc(master_, id);
-    const uint32_t n = consec_timeout_[i];
-    consec_timeout_[i] = 0;
-
-    if (prc == MB_RC_OK) {
-        printf_color(PrintColor::Yellow,
-                     "[DriveTask] 电机 %d 连续 %u 次超时，但单独探测有应答，仍按在线处理\n", id, n);
-        return;
-    }
-
-    if (MotorMapping::isOnline(id)) {
-        MotorMapping::setOnline(id, false);
-        printf_color(PrintColor::Red,
-                     "[DriveTask] 电机 %d 连续 %u 次超时且探测无应答（%s），判定掉线；"
-                     "每秒重探，恢复后自动重新下发\n", id, n, modbusRcName(prc));
+    switch (job_) {
+    case Job::Probe: next_ = Job::Init; break;
+    case Job::Init: next_ = Job::Enable; break;
+    case Job::Enable:
+        drives_ready_ = true;
+        next_ = Job::Move;
+        printf_color(PrintColor::Green, "[DriveTask] 三轴已就绪\n");
+        break;
+    case Job::Move: break;
     }
 }
 
-void ArmDriveTask::publishStatus(const ArmCommand& cmd)
+bool ArmDriveTask::prepareTarget(int i, double req)
 {
-    ArmStatus st{};
-    st.seq = cycle_++;                                   // 每拍递增：上位机据此判活
-    // bit0 = 正在按命令下发；bit1（实测有效）暂不置位，因为还没有回读
-    st.state = (uint8_t)(((cmd.mode == 1) && drives_ready_) ? 0x01 : 0x00);
-    for (int i = 0; i < 3; ++i)
-        st.online[i] = MotorMapping::isOnline(i + 1) ? 1 : 0;
-    shm_.writeStatus(st);
-}
-
-void ArmDriveTask::run()
-{
-    print_loop_rate();
-
-    // ① 读共享内存里的三个目标角度（以及 mode）
-    ArmCommand cmd;
-    shm_.readCommand(cmd);
-
-    // ② 发布状态（seq 递增；工具脚本靠它判断底层是否在运行）
-    publishStatus(cmd);
-
-    // ③ 驱动器准备（只做一次）
-    if (!drives_ready_ && !ensureDrivesReady()) return;
-
-    // ④ 已判定掉线的电机：每 1s 轮转重探一台，通了就自动重新纳入下发
-    if (++offline_probe_tick_ >= OFFLINE_REPROBE_PERIOD) {
-        offline_probe_tick_ = 0;
-        for (int id = 1; id <= 3; ++id) {
-            if (MotorMapping::isOnline(id)) continue;          // 只探离线的
-            if (MotorMapping::probeMotorRc(master_, id) == MB_RC_OK) {
-                MotorMapping::setOnline(id, true);
-                consec_timeout_[id - 1] = 0;
-                last_rc_[id - 1] = 0;
-                printf_color(PrintColor::Green,
-                             "[DriveTask] 电机 %d 已恢复通信，重新纳入下发\n", id);
-            }
-            break;                                             // 每轮只探一台
-        }
-    }
-
-    // ⑤ mode != 1 表示上位机空闲，不下发
-    if (cmd.mode != 1) return;
-
-    // ⑥ 每个周期只发一台，1→2→3 轮转（thread_t=4ms → 每台约 83Hz；5ms 时为 66Hz）
-    const int id = next_motor_;
-    next_motor_ = (next_motor_ % 3) + 1;
-    if (!MotorMapping::isOnline(id)) return;
-
-    // ⑦ 关节角限幅：超出 joint.min_pos / joint.max_pos 就夹到边界（每次下发前都检查）
-    const int i = id - 1;
-    const double req = cmd.theta[i];                              // 上位机请求的角度
+    const int id = i + 1;
     if (!std::isfinite(req)) {                                    // NaN/Inf：本拍跳过，免得 llround 出未定义值
         if (clamp_state_[i] != 2) {
             clamp_state_[i] = 2;
             printf_color(PrintColor::Red,
-                         "[DriveTask] 电机 %d 收到非法角度（NaN/Inf），已跳过下发\n", id);
+                         "[DriveTask] 电机 %d 收到非法角度（NaN/Inf），三轴跳过本拍\n", id);
         }
-        return;
+        return false;
     }
     if (clamp_state_[i] == 2) clamp_state_[i] = 0;                 // 恢复正常数值
     const double lo = MotorMapping::minJointAngle(i);
@@ -236,25 +210,83 @@ void ArmDriveTask::run()
             ? (theta - MotorMapping::jointOffset(i)) * MotorMapping::jointDir(i) *
                   MotorMapping::gearRatio(i)
             : theta;
-    const uint32_t counts =
+    targets_[i] =
         (uint32_t)(int32_t)std::llround(MotorMapping::angleToMotorPos(motor_deg));
 
-    // ⑨ 下发绝对位置指令
-    const int rc = MotorMapping::moveAbsoluteRc(master_, id, counts, 0,
-                                               MotorMapping::motorAccel(i),
-                                               MotorMapping::motorSpeed(i));
-    noteResult(id, rc);                               // 在线/离线判定
-    if (rc == MB_RC_OK) {
-        last_rc_[id - 1] = 0;
-    } else if (last_rc_[id - 1] != rc) {          // 只在失败原因变化时打印，避免刷屏
-        last_rc_[id - 1] = rc;
-        printf_color(PrintColor::Red,
-                     "[DriveTask] 电机 %d 下发失败：%s（目标 %.3f° → %u 计数）\n",
-                     id, modbusRcName(rc), motor_deg, counts);
+    return true;
+}
+
+void ArmDriveTask::publishStatus(bool active)
+{
+    ArmStatus st{};
+    st.seq = cycle_++;
+    st.state = active ? 0x01 : 0x00;
+    for (int i = 0; i < 3; ++i)
+        st.online[i] = MotorMapping::isOnline(i + 1);
+    shm_.writeStatus(st);
+}
+
+void ArmDriveTask::run()
+{
+    print_loop_rate();
+    ArmCommand cmd{};
+    shm_.readCommand(cmd);
+    bool busy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        busy = remaining_ != 0;
     }
+    // remaining_ == 0 时所有工作线程都在等下一代，结果与目标可独占访问。
+    if (busy) {
+        publishStatus(drives_ready_ && cmd.mode == 1);
+        return;
+    }
+    if (in_flight_) finishBatch();
+
+    if (fault_ && next_ == Job::Init) {
+        // 故障期间只读探测，禁止旧的 mode=1 自动重新触发运动。
+        if (cmd.mode == 0) {
+            fault_ = false;
+        } else {
+            next_ = Job::Probe;
+            retry_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        }
+    }
+    bool send = std::chrono::steady_clock::now() >= retry_at_;
+    if (next_ == Job::Move) {
+        send = cmd.mode == 1;
+        if (send) {
+            for (int i = 0; i < 3; ++i)
+                send &= prepareTarget(i, cmd.theta[i]);
+        }
+    }
+    if (send) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            job_ = next_;
+            in_flight_ = true;
+            remaining_ = 3;
+            ++generation_;
+        }
+        wake_.notify_all();
+    }
+    publishStatus(send && drives_ready_);
+}
+
+void ArmDriveTask::stopWorkers()
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopping_ = true;
+    }
+    wake_.notify_all();
+    for (auto& worker : workers_)
+        if (worker.joinable()) worker.join();
 }
 
 void ArmDriveTask::cleanup()
 {
+    stopWorkers();
+    publishStatus(false);
     printf_color(PrintColor::Green, "[DriveTask] cleanup\n");
 }

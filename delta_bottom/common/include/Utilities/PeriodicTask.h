@@ -8,6 +8,7 @@
 #define PROJECT_PERIODICTASK_H
 
 #include <string>
+#include <atomic>
 #include <vector>
 #include <pthread.h>
 #include <sched.h>
@@ -60,7 +61,7 @@ class PeriodicTask
   static void* func(void* p);
 
   float _period;
-  volatile bool _running = false;
+  std::atomic<bool> _running{false};
   float _lastRuntime = 0;
   float _lastPeriodTime = 0;
   float _maxPeriod = 0;

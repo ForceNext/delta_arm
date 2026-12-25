@@ -15,17 +15,12 @@
 class SerialPort
 {
 private:
-   struct DriveParam
-   {
-       std::string port_name;  // 串口名称
-       int baud_rate;          // 波特率
-   };
-   DriveParam param;
-   char yaml_err = 0;
    int fd_ = -1;
    bool serial_opened_ = false;
 public:
-    SerialPort(int argc, char** argv);
+    SerialPort() = default;
+    SerialPort(const SerialPort&) = delete;
+    SerialPort& operator=(const SerialPort&) = delete;
     ~SerialPort();
     bool setInterfaceAttrs(int baudrate);
     int baudrateToSpeed(int baudrate);

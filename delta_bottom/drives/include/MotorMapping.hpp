@@ -110,7 +110,6 @@ public:
 
     // —— 电机使能 ——
     static bool setMotorEnable(ModbusMaster& master, int motorId, bool enable);  // 单台使能/失能
-    static void enableMotors(ModbusMaster& master);                              // 使能所有在线电机
 
     // —— 运动控制 ——
     static bool moveAbsolute(ModbusMaster& master, int motorId, uint32_t position,

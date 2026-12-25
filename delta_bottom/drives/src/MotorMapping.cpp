@@ -64,13 +64,6 @@ bool MotorMapping::setMotorEnable(ModbusMaster& master, int motorId, bool enable
     return master.writeRegister((uint8_t)motorId, Cmd::ENABLE, enable ? 0x0000 : 0x0001);
 }
 
-// 使能所有在线电机（启动时调用）
-void MotorMapping::enableMotors(ModbusMaster& master)
-{
-    for (int id = 1; id <= 3; ++id)
-        if (g_online[id - 1])
-            master.writeRegister((uint8_t)id, Cmd::ENABLE, 0x0000);
-}
 
 // 发送绝对位置控制命令（功能码 0x10，寄存器 0xF2）：
 //   方向(1) + 加减速(1) + 速度(2) + 位置(4)，共 4 个寄存器

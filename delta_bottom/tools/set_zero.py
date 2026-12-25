@@ -28,11 +28,11 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import motor_ports as mp
 import probe_bus as pb          # noqa: E402  建帧 / CRC / 波特率
 import read_angles as ra        # noqa: E402  读位置（带 CRC 校验与重试）
 import set_angle as sa          # noqa: E402  共享内存（判断底层是否在跑）
 
-DEV = "/dev/ttyACM0"
 BAUD = 256000
 DEG2CNT = 51200.0 / 360.0
 
@@ -62,27 +62,6 @@ def bottom_alive():
         return False
 
 
-def open_port(dev=None):
-    fd = os.open(dev or DEV, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-    a = termios.tcgetattr(fd)
-    iflag, oflag, cflag, lflag, isp, osp, cc = a
-    cflag = (cflag & ~termios.CSIZE) | termios.CS8
-    cflag &= ~(termios.PARENB | termios.CSTOPB | termios.CRTSCTS)
-    cflag |= termios.CREAD | termios.CLOCAL
-    lflag &= ~(termios.ICANON | termios.ECHO | termios.ECHOE |
-               termios.ECHONL | termios.ISIG)
-    iflag &= ~(termios.IXON | termios.IXOFF | termios.IXANY | termios.IGNBRK |
-               termios.BRKINT | termios.PARMRK | termios.ISTRIP | termios.INLCR |
-               termios.IGNCR | termios.ICRNL)
-    oflag &= ~(termios.OPOST | termios.ONLCR)
-    cc[termios.VMIN] = 0
-    cc[termios.VTIME] = 0
-    termios.tcsetattr(fd, termios.TCSANOW,
-                      [iflag, oflag, cflag, lflag, termios.B9600, termios.B9600, cc])
-    pb.set_baud(fd, BAUD)
-    return fd
-
-
 def send_expect_echo(fd, frame, timeout=0.08):
     """发送并等 8 字节回显（06H 会原样回显），校验 CRC"""
     termios.tcflush(fd, termios.TCIFLUSH)
@@ -107,7 +86,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="只读位置并打印要发的帧，不写入")
     ap.add_argument("--ask", action="store_true", help="清零前询问一次")
     ap.add_argument("--yes", action="store_true", help=argparse.SUPPRESS)  # 兼容旧用法，无作用
-    ap.add_argument("--dev", default=None, help="串口设备，默认 /dev/ttyACM0")
+    ap.add_argument("--dev", default=None, help="指定共用串口，默认各轴使用 ACM0/1/2")
     args = ap.parse_args()
 
     try:
@@ -147,16 +126,16 @@ def main():
             print("已取消")
             return 0
 
-    fd = open_port(args.dev)
+    fds = mp.open_axes(mp.devices(axes, args.dev), BAUD)
     ok_all = True
     try:
         for a in axes:
-            ok, raw = send_expect_echo(fd, frames[a])
+            ok, raw = send_expect_echo(fds[a], frames[a])
             print(f"  轴{a}: {'✓ 已清零' if ok else '✗ 清零失败'}  应答 {raw}")
             ok_all &= ok
             time.sleep(0.05)
     finally:
-        os.close(fd)
+        mp.close_axes(fds)
 
     time.sleep(0.15)
     after, online2, _ = ra.read_from_serial(dev=args.dev)

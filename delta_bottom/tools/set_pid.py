@@ -37,6 +37,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import motor_ports as mp
 import probe_bus as pb          # noqa: E402  建帧 / CRC / 波特率
 import read_pid as rp           # noqa: E402  收帧 / 重试 / 读 PID
 
@@ -157,7 +158,7 @@ def main():
                     help="写入尝试次数（默认 5；每次写后都读回校验）")
     ap.add_argument("--settle", type=float, default=2.0,
                     help="读旧值后、首次写入前等待（秒，默认 2）")
-    ap.add_argument("--dev", default=None, help="串口设备，默认 /dev/ttyACM0")
+    ap.add_argument("--dev", default=None, help="指定共用串口，默认各轴使用 ACM0/1/2")
     ap.add_argument("--baud", type=int, default=rp.BAUD, help="波特率（默认 256000）")
     ap.add_argument("--raw", action="store_true", help="打印写/ACK 原始帧")
     args = ap.parse_args()
@@ -169,9 +170,10 @@ def main():
         print("--axis 格式不对，示例：--axis 1-3 或 --axis 1,3", file=sys.stderr)
         return 1
 
-    dev = args.dev or rp.DEV
-    if not os.path.exists(dev):
-        print(f"[错误] 串口不存在: {dev}", file=sys.stderr)
+    try:
+        dev = mp.devices(axes, args.dev)
+    except ValueError as e:
+        print(e, file=sys.stderr)
         return 1
     if rp.bottom_alive():
         print("[拒绝] delta_bottom 正在运行（共享内存 status.seq 在变化），串口被它占用。\n"
@@ -181,7 +183,7 @@ def main():
     # —— 仅保存 ——
     if args.save_only:
         try:
-            fd = rp.open_port(dev, args.baud)
+            fds = mp.open_axes(dev, args.baud)
         except OSError as e:
             print(f"[错误] 打开 {dev} 失败: {e}", file=sys.stderr)
             return 1
@@ -190,13 +192,13 @@ def main():
             for addr in axes:
                 frame = build_save(addr)
                 ok, raw, err, att = send_expect_ack(
-                    fd, frame, addr, 0x06, SAVE_REG, 0x01,
+                    fds[addr], frame, addr, 0x06, SAVE_REG, 0x01,
                     window=args.window, gap=args.gap)
                 print(f"轴{addr} 保存: {'OK' if ok else '失败'}（{att} 次）"
                       + (f"  [{raw.hex(' ').upper()}]" if args.raw else ""))
                 bad += not ok
         finally:
-            os.close(fd)
+            mp.close_axes(fds)
         return 0 if bad == 0 else 1
 
     # —— 恢复模式：从备份读 loop/values ——
@@ -234,7 +236,7 @@ def main():
                 print("[警告] P=0：位置环/速度环没有比例增益，可能完全没刚度", file=sys.stderr)
 
     try:
-        fd = rp.open_port(dev, args.baud)
+        fds = mp.open_axes(dev, args.baud)
     except PermissionError:
         print(f"[错误] 没有权限打开 {dev}：把当前用户加入 dialout 组，或临时用 sudo。",
               file=sys.stderr)
@@ -251,7 +253,7 @@ def main():
             bad = 0
             for addr in axes:
                 vals, raw, err, att = read_pid_vals(
-                    fd, addr, loop, args.window, args.verify_wait, args.gap)
+                    fds[addr], addr, loop, args.window, args.verify_wait, args.gap)
                 if vals is None:
                     print(f"  {addr}   {loop:8s}  读取失败：{err}")
                     bad += 1
@@ -272,7 +274,7 @@ def main():
         current = {}
         for addr in axes:
             vals, raw, err, att = read_pid_vals(
-                fd, addr, loop, args.window, args.verify_wait, args.gap)
+                fds[addr], addr, loop, args.window, args.verify_wait, args.gap)
             if vals is None:
                 print(f"[警告] 轴{addr} 当前值读取失败：{err}", file=sys.stderr)
                 if not args.force:
@@ -310,7 +312,7 @@ def main():
                 # ACK 只作参考：8 字节 ACK 很容易在总线上被破坏，但 21 字节写帧可能已经成功。
                 # 真正的判据是下面的读回值。
                 ack_ok, ack_raw, ack_err, _ = send_expect_ack(
-                    fd, frame, addr, 0x10, WRITE_REG[loop], 0x06,
+                    fds[addr], frame, addr, 0x10, WRITE_REG[loop], 0x06,
                     window=args.window, gap=0.0, trials=1)
                 if args.raw:
                     print(f"  轴{addr} 第{attempt}次 写帧 {frame.hex(' ').upper()}  "
@@ -318,7 +320,7 @@ def main():
                 # 写后等一会再读回：驱动器/总线都需要恢复时间
                 time.sleep(max(1.0, args.gap))
                 got, rraw, rerr, ratt = read_pid_vals(
-                    fd, addr, loop, args.window, args.verify_wait, args.gap)
+                    fds[addr], addr, loop, args.window, args.verify_wait, args.gap)
                 if got == w:
                     note = "ACK OK" if ack_ok else "ACK 坏但读回一致"
                     print(f"轴{addr} {loop} 环：{fmt_pid(w)}  写入+读回 OK"
@@ -349,7 +351,7 @@ def main():
             for addr in axes:
                 frame = build_save(addr)
                 ok, raw, err, att = send_expect_ack(
-                    fd, frame, addr, 0x06, SAVE_REG, 0x01,
+                    fds[addr], frame, addr, 0x06, SAVE_REG, 0x01,
                     window=args.window, gap=args.gap)
                 print(f"轴{addr} 保存参数: {'OK' if ok else '失败'}（{att} 次）"
                       + (f"  [{raw.hex(' ').upper()}]" if args.raw else ""))
@@ -364,7 +366,7 @@ def main():
                   "\n       确认效果后加 --save 保存，或稍后用 --save-only 保存。")
         return 0
     finally:
-        os.close(fd)
+        mp.close_axes(fds)
 
 
 if __name__ == "__main__":

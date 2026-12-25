@@ -49,62 +49,6 @@ bool setArbitraryBaud(int fd, int baudrate)
 
 SerialPort::~SerialPort() { close(); }
 
-//串口类构造函数
-SerialPort::SerialPort(int argc, char** argv)
-{
-    //读取yaml
-    std::string path = (argc > 1) ? argv[1] : "configs/hardware_config.yaml";
-    try 
-    {
-        YAML::Node root = YAML::LoadFile(path);
-        auto serial = root["serial"];
-        param.port_name = serial["port"].as<std::string>();
-        param.baud_rate = serial["baudrate"].as<int>();
-        std::cerr << "设置yaml文件参数 -- " << param.port_name << ", " << param.baud_rate << std::endl;
-        yaml_err = 0; // 成功读取
-    } 
-    catch (const YAML::BadFile& e)
-    {
-        std::cerr << "yaml文件打开错误[" << path << "]: " << e.what() << "\n";
-        yaml_err = 1; // 读取失败
-    }
-    catch (const YAML::ParserException& e)
-    {
-        std::cerr << "YAML 语法错误: " << e.what() << "\n";
-        yaml_err = 2; // 语法错误
-    }
-    catch (const YAML::BadConversion& e)
-    {
-        std::cerr << "类型转换错误: " << e.what() << "\n";
-        yaml_err = 3; // 类型转换错误
-    }
-    catch (const YAML::Exception& e)
-    {
-        std::cerr << "YAML 错误: " << e.what() << "\n";
-        yaml_err = 4; // YAML 错误
-    }
-    catch (const std::exception& e)
-    {
-        std::cerr << "其他错误: " << e.what() << "\n";
-        yaml_err = 5; // 其他错误
-    }
-    if(yaml_err != 0)
-    {
-        std::cerr << "yaml文件读取失败,将使用默认参数" << std::endl;
-        param.port_name = "/dev/ttyUSB0";
-        param.baud_rate = 921600;
-        std::cerr << "设置默认参数 -- " << param.port_name << ", " << param.baud_rate << std::endl;
-    }
-    if(open(param.port_name, param.baud_rate))//开启串口
-    {
-        serial_opened_ = true;
-    }
-    else
-    {
-        serial_opened_ = false; 
-    }
-}
-
 int SerialPort::baudrateToSpeed(int baudrate) 
 {
     switch (baudrate) {
@@ -194,13 +138,15 @@ bool SerialPort::open(const std::string& port, int baudrate)
         close();
         return false;
     }
+    serial_opened_ = true;
     tcflush(fd_, TCIOFLUSH);
-    std::cerr << "成功开启串口--" <<"端口:"<< param.port_name << "--波特率:" << param.baud_rate << std::endl;
+    std::cerr << "成功开启串口--" <<"端口:"<< port << "--波特率:" << baudrate << std::endl;
     return true;
 }
 
 void SerialPort::close()
 {
+    serial_opened_ = false;
     if (fd_ != -1) {
         ::close(fd_);
         fd_ = -1;
