@@ -22,7 +22,7 @@
 </section>
 <section class="controls">
 <div class="top"><h2>运动控制</h2><button id="unlock">解锁控制</button></div>
-<div class="tabs"><button class="chosen" id="jogTab">连续点动</button><button id="targetTab">坐标定位</button></div>
+<div class="tabs"><button class="chosen" id="jogTab">连续点动</button><button id="targetTab">坐标定位</button><button id="drawTab">绘图输出</button></div>
 <div id="jog">
 <div class="hint">按住移动，松开停发 · Z 正方向向下</div>
 <div class="pad">
@@ -37,6 +37,7 @@
 <div class="presets"><button id="here">填入当前位置</button><button id="home">填入中心点</button></div>
 <button id="move">按住前往目标 · 松开停发</button>
 </div>
+<div id="draw" hidden><div class="hint">在画布中绘制，范围约 200 × 200 mm（z = 250 mm 平面）</div><canvas id="drawCanvas"></canvas><div class="draw-actions"><button id="clearDraw">清空笔迹</button><button id="sendDraw">发送到末端</button></div></div>
 <div class="speed"><label for="speed">末端速度</label><output id="v">10 mm/s</output></div>
 <input type="range" id="speed" min="1" max="30" value="10">
 <div class="bounds"><span>1 mm/s</span><span>30 mm/s</span></div>

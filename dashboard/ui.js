@@ -63,11 +63,57 @@ setInterval(async()=>{
 },85);
 function tab(jog){
  release();message='';
- $('jog').hidden=!jog;$('target').hidden=jog;
- $('jogTab').classList.toggle('chosen',jog);$('targetTab').classList.toggle('chosen',!jog);
+ $('jog').hidden=!jog;$('target').hidden=jog;$('draw').hidden=true;
+ $('jogTab').classList.toggle('chosen',jog);$('targetTab').classList.toggle('chosen',!jog);$('drawTab').classList.remove('chosen');
  draw();
 }
 $('jogTab').onclick=()=>tab(true);$('targetTab').onclick=()=>tab(false);
+$('drawTab').onclick=()=>{release();message='';$('jog').hidden=true;$('target').hidden=true;$('draw').hidden=false;document.querySelectorAll('.tabs button').forEach(b=>b.classList.remove('chosen'));$('drawTab').classList.add('chosen');drawCanvasResize()};
+const drawCanvas=$('drawCanvas');let strokes=[],activeStroke=null;
+const DRAW_MM=200, DRAW_Z=250, DRAW_MAX_POINTS=120;   // z=250 平面，约 200×200 mm（四角也保证可达）
+function drawCanvasResize(){
+ const d=devicePixelRatio||1, w=drawCanvas.clientWidth;
+ if(drawCanvas.clientHeight!==w)drawCanvas.style.height=w+'px';   // 保持正方形，x/y 同比例，避免图形被拉伸
+ const h=drawCanvas.clientHeight;
+ if(drawCanvas.width!==Math.round(w*d)||drawCanvas.height!==Math.round(h*d)){drawCanvas.width=Math.round(w*d);drawCanvas.height=Math.round(h*d)}
+ const c=drawCanvas.getContext('2d');c.setTransform(d,0,0,d,0,0);c.clearRect(0,0,w,h);c.strokeStyle='#175ee3';c.lineWidth=2;c.lineCap='round';
+ for(const st of strokes){c.beginPath();st.forEach((p,i)=>i?c.lineTo(p[0],p[1]):c.moveTo(p[0],p[1]));c.stroke()}
+}
+function drawPoint(e){const r=drawCanvas.getBoundingClientRect();return [Math.max(0,Math.min(r.width,e.clientX-r.left)),Math.max(0,Math.min(r.height,e.clientY-r.top))]}
+// 按弧长重采样，避免按序号抽样时把短笔画/拐角跳掉；点数上限受服务端请求体大小限制
+function resamplePath(pts,maxN){
+ if(pts.length<=maxN)return pts;
+ const acc=[0];for(let i=1;i<pts.length;i++)acc.push(acc[i-1]+Math.hypot(pts[i][0]-pts[i-1][0],pts[i][1]-pts[i-1][1]));
+ const total=acc[acc.length-1];if(!(total>0))return [pts[0]];
+ const out=[];let j=0;
+ for(let k=0;k<maxN;k++){
+  const target=total*k/(maxN-1);
+  while(j<pts.length-2&&acc[j+1]<target)j++;
+  const seg=acc[j+1]-acc[j]||1, t=Math.max(0,Math.min(1,(target-acc[j])/seg));
+  const a=pts[j], b=pts[j+1]||a;
+  out.push([a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t,a[2]+(b[2]-a[2])*t]);
+ }
+ return out;
+}
+drawCanvas.onpointerdown=e=>{
+ if(!token)return error(Error('请先解锁控制'));
+ if(!fresh())return error(Error('等待反馈就绪'));
+ drawCanvas.setPointerCapture(e.pointerId);activeStroke=[drawPoint(e)];strokes.push(activeStroke);drawCanvasResize();
+};
+drawCanvas.onpointermove=e=>{if(activeStroke){activeStroke.push(drawPoint(e));drawCanvasResize()}};
+drawCanvas.onpointerup=drawCanvas.onpointercancel=()=>{activeStroke=null};
+$('clearDraw').onclick=()=>{strokes=[];drawCanvasResize()};
+$('sendDraw').onclick=async()=>{
+ if(!token)return error(Error('请先解锁控制'));
+ if(!strokes.length)return error(Error('请先绘制图像'));
+ const r=drawCanvas.getBoundingClientRect();
+ let path=strokes.flatMap(st=>st.filter((p,i)=>i===0||Math.hypot(p[0]-st[i-1][0],p[1]-st[i-1][1])>3)
+   .map(p=>[(p[0]/r.width-.5)*DRAW_MM,(.5-p[1]/r.height)*DRAW_MM,DRAW_Z]));
+ path=resamplePath(path,DRAW_MAX_POINTS);
+ if(!path.length)return error(Error('请先绘制图像'));
+ try{hold='draw';await api('draw',{path,speed:+$('speed').value,hold});strokes=[];drawCanvasResize();put('绘图任务已发送，正在执行')}catch(e){error(e)}
+};
+window.addEventListener('resize',drawCanvasResize);
 $('speed').oninput=()=>$('v').textContent=$('speed').value+' mm/s';
 function fill(p){if(p)fields.forEach((f,i)=>f.value=fmt(p[i]));draw()}
 $('here').onclick=()=>fill(state.xyz);$('home').onclick=()=>fill([0,0,250]);
@@ -105,7 +151,7 @@ function render(){
  });
  if(!ready)put(s.note||'无新鲜反馈，控制已禁用',true);
  else if(message)put(message,true);
- else if(s.moving)put('正在移动 · 松开按钮停止下发');
+ else if(s.moving)put(s.drawing?'正在绘图 · 请等待完成':'正在移动 · 松开按钮停止下发');
  else if(s.note)put(s.note);
  else put(token?'已解锁 · 按住方向或定位按钮开始':s.armed||s.mode?'另一控制端正在使用':'请先解锁控制');
  draw();

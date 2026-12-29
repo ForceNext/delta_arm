@@ -68,3 +68,5 @@ footer{text-align:center;padding:16px}
 @media(max-width:560px){section{padding:15px}.brand b{font-size:16px}.brand svg{width:27px}.lights{order:3;width:100%}#stop{margin-left:auto}.stats{font-size:11px}.scene{margin:0 -15px}.metrics b{font-size:18px}.legend{gap:10px}.metrics div{padding-left:6%}.hint{font-size:11px}}
 
 .telemetry .top{flex-wrap:wrap}.stats b{white-space:nowrap}
+#drawCanvas{width:100%;height:auto;aspect-ratio:1/1;border:1px solid #cbd9e5;border-radius:10px;background:repeating-linear-gradient(0deg,#f8fbfd 0,#f8fbfd 32px,#e8f0f5 33px),repeating-linear-gradient(90deg,transparent 0,transparent 32px,#e8f0f5 33px);touch-action:none;cursor:crosshair}
+.draw-actions{display:flex;gap:8px;margin-top:9px}.draw-actions button{flex:1;font-size:12px}.draw-actions #sendDraw{background:var(--blue);color:white}

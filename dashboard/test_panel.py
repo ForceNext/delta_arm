@@ -50,6 +50,66 @@ class TestPanel(unittest.TestCase):
                 self.action('move',goal=goal,speed=10,order=i+1,hold='a')
         self.assertIsNone(self.panel.motion)
 
+    def run_draw(self, path, speed=10, ticks=300):
+        self.action('draw', path=path, speed=speed, hold='draw', order=1)
+        for i in range(ticks):
+            self.advance(1)
+            if i % 8 == 0 and self.panel.motion:
+                self.action('ping', hold='draw')
+            if not self.panel.motion and i > 2:
+                break
+        return i + 1
+
+    def test_draw_runs_to_last_point(self):
+        # 回归：draw 曾把 step_time 设成 now+3600 导致永远不前进；且最后一个点被跳过
+        self.action('draw', path=[[0, 0, 250], [5, 0, 250], [10, 0, 250]], speed=10, hold='draw', order=1)
+        self.assertEqual(self.panel.step_time, self.t)
+        for i in range(300):
+            self.advance(1)
+            if i % 8 == 0 and self.panel.motion:
+                self.action('ping', hold='draw')
+            if not self.panel.motion and i > 2:
+                break
+        self.assertAlmostEqual(self.panel.xy[0], 10.0, places=2)
+        self.assertEqual(self.panel.note, '绘图完成')
+        self.assertEqual(self.panel.mode, 0)
+        self.assertIsNone(self.panel.motion)
+
+    def test_draw_first_point_at_current(self):
+        self.run_draw([[0, 0, 250], [8, 0, 250]])
+        self.assertAlmostEqual(self.panel.xy[0], 8.0, places=2)
+        self.assertEqual(self.panel.note, '绘图完成')
+
+    def test_draw_tolerates_measurement_offset(self):
+        # 实机反馈与指令可能有稳态偏差；不能因为到不了 0.6mm 就永远卡在当前点
+        original = self.panel.measure
+        def offset_measure(q, now, counts=None):
+            original(q, now, counts)
+            if self.panel.xy:
+                self.panel.xy = [self.panel.xy[0] + 1.0, self.panel.xy[1], self.panel.xy[2]]
+        self.panel.measure = offset_measure
+        self.run_draw([[0, 0, 250], [8, 0, 250]], speed=10, ticks=400)
+        self.assertEqual(self.panel.note, '绘图完成')
+        self.assertAlmostEqual(self.panel.xy[0] - 1.0, 8.0, places=1)
+
+    def test_draw_rejects_unreachable_without_lock(self):
+        with self.assertRaises(ValueError):
+            self.action('draw', path=[[0, 0, 250], [105, 105, 250]], speed=10, hold='draw', order=1)
+        self.assertIsNone(self.panel.motion)
+        self.assertTrue(self.panel.owner)
+        self.assertTrue(self.panel.alive)
+        self.assertEqual(self.panel.mode, 0)
+
+    def test_draw_heartbeat_timeout(self):
+        self.action('draw', path=[[0, 0, 250], [10, 0, 250], [20, 0, 250]], speed=5, hold='draw', order=1)
+        self.advance(5)
+        self.assertTrue(self.panel.motion)
+        self.action('ping', hold='draw')
+        self.advance(40)   # ping 把 deadline 设为 now+0.3，之后 0.44 s 无心跳
+        self.assertIsNone(self.panel.motion)
+        self.assertIsNone(self.panel.owner)
+        self.assertEqual(self.panel.mode, 0)
+
     def test_other_writer(self):
         self.panel.link = link = unittest.mock.Mock()
         data = server.shm.ArmSharedData()

@@ -68,6 +68,9 @@ class Panel:
         self.link = Link() if live else None
         self.lock = threading.Lock()
         self.owner = self.motion = self.expected = None
+        self.draw_path = []
+        self.drawing = False
+        self.settle_since = 0
         self.lease = self.deadline = self.last_sample = self.last_tick = 0
         self.seq = self.prev_seq = self.rate = self.mode = 0
         self.rate_time = self.step_time = clock()
@@ -105,6 +108,9 @@ class Panel:
     def stop(self, message='', lock=False):
         moving = self.motion is not None
         self.motion = None
+        self.draw_path = []
+        self.drawing = False
+        self.settle_since = 0
         self.note = message
         if lock:
             self.owner = self.expected = None
@@ -166,6 +172,13 @@ class Panel:
             self.stop('反馈过期或连接中断，已锁定', True)
         if not self.motion:
             return
+        if now > self.deadline and not self.draw_path:
+            self.stop('点动心跳超时，已停发', True)
+            return
+        if self.draw_path and math.dist(self.xy, self.motion[1]) < .6:
+            next_point = self.draw_path.pop(0)
+            self.motion = self.xy[:], next_point, self.motion[2]
+            self.settle_since = 0
         if now > self.deadline:
             self.stop('点动心跳超时，已停发', True)
             return
@@ -177,8 +190,21 @@ class Panel:
         distance = math.dist(pos, goal)
         if distance < .001:
             if math.dist(self.xy, goal) < .5:
-                self.stop('已到达目标')
+                self.stop('绘图完成' if self.drawing else '已到达目标')
                 return
+            if self.drawing:
+                # 实机反馈可能有 0.5~几 mm 的稳态偏差；命令到位后最多等 0.4s，
+                # 实测仍到不了 0.5mm 就继续下一个点/结束，避免绘图卡死在某个点。
+                if self.settle_since == 0:
+                    self.settle_since = now
+                if now - self.settle_since > .4:
+                    if self.draw_path:
+                        next_point = self.draw_path.pop(0)
+                        self.motion = self.xy[:], next_point, speed
+                        self.settle_since = 0
+                        return
+                    self.stop('绘图完成')
+                    return
         ratio = min(1, speed*min(dt,.025)/max(.001,distance))
         point = [x+(y-x)*ratio for x,y in zip(pos,goal)]
         q = self.solve(point)
@@ -220,6 +246,51 @@ class Panel:
             if self.motion and body.get('hold') == self.hold:
                 self.deadline = now+.3
             return {}
+        if op == 'draw':
+            if self.motion or not self.ready(now) or self.mode:
+                raise ValueError('当前无法启动运动')
+            raw = body.get('path')
+            if not isinstance(raw, list) or not 1 <= len(raw) <= 500:
+                raise ValueError('绘图路径无效')
+            try:
+                speed = float(body.get('speed', 10))
+            except (TypeError, ValueError):
+                raise ValueError('速度无效')
+            if not math.isfinite(speed) or not 1 <= speed <= 30:
+                raise ValueError('速度应在 1–30 mm/s')
+            speed = max(1.0, min(30.0, speed))
+            path=[]
+            for p in raw:
+                if not isinstance(p,list) or len(p)!=3: raise ValueError('绘图点无效')
+                try:
+                    point=[float(v) for v in p]
+                except (TypeError, ValueError):
+                    raise ValueError('绘图点无效')
+                if not all(map(math.isfinite, point)):
+                    raise ValueError('绘图点无效')
+                self.solve(point)
+                if not path or math.dist(path[-1],point)>1: path.append(point)
+            if not path: raise ValueError('绘图路径为空')
+            # 预校验整条折线（当前点→首点、相邻点之间）。否则不可达段会在 tick 中
+            # 抛异常，run() 会把 alive=False 并锁定面板，而不是友好地报错。
+            segments = [self.xy[:]] + path
+            for i in range(len(segments)-1):
+                a, b = segments[i], segments[i+1]
+                steps = max(1, math.ceil(math.dist(a, b)))
+                for n in range(1, steps + 1):
+                    try:
+                        self.solve([x+(y-x)*n/steps for x, y in zip(a, b)])
+                    except ValueError as e:
+                        raise ValueError(f'绘图路径第 {i + 1} 段经过不可达区域：{e}')
+            self.draw_path=path[1:]
+            self.drawing=True
+            self.settle_since=0
+            self.motion=self.xy[:],path[0],speed
+            hold=body.get('hold','draw')
+            self.hold=hold if isinstance(hold,str) and hold else 'draw'
+            self.note=''
+            self.step_time, self.deadline = now, now+3600
+            return {}
         if op != 'move' or self.motion or not self.ready(now) or self.mode:
             raise ValueError('当前无法启动运动')
         speed = float(body['speed'])
@@ -252,6 +323,7 @@ class Panel:
         if not isinstance(self.hold,str) or not self.hold:
             raise ValueError('缺少按压编号')
         self.motion = start, goal, speed
+        self.settle_since = 0
         self.note = ''
         self.step_time, self.deadline = now, now+.3
         return {}
@@ -259,7 +331,7 @@ class Panel:
     def status(self):
         now = clock()
         return dict(writes=self.writes, reads=self.reads, live=bool(self.link), connected=self.alive, online=self.online,
-                    ready=self.ready(now), armed=bool(self.owner), moving=bool(self.motion),
+                    ready=self.ready(now), armed=bool(self.owner), moving=bool(self.motion), drawing=bool(self.drawing),
                     mode=self.mode, xyz=self.xy, q=self.q, counts=self.counts,
                     target=self.motion[1] if self.motion else None, cmd=self.command if self.mode else None,
                     age=round((now-self.last_sample)*1000) if self.last_sample else None,
@@ -310,7 +382,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(403)
         try:
             size = int(self.headers['Content-Length'])
-            if not 0 < size <= 2048:
+            if not 0 < size <= 16384:
                 raise ValueError('请求长度无效')
             body = json.loads(self.rfile.read(size))
             with panel.lock:
