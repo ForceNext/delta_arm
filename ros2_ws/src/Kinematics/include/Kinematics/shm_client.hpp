@@ -39,6 +39,9 @@ struct ArmStatus
   uint64_t seq = 0;                          // 底层写入序号（每拍递增，可判活）
   uint8_t state = 0;                         // bit0=正在按命令运行；bit1=实测有效
   uint8_t online[3] = {0, 0, 0};             // 各电机在线标志
+  // 使用原有的 4 字节对齐空隙，后续字段偏移不变。批次数按 65536 回绕。
+  uint16_t write_batches = 0;               // 三轴确认写入
+  uint16_t read_batches = 0;                // 三轴完整反馈（含空闲采样）
   double theta[3] = {0.0, 0.0, 0.0};         // 电机角（度）——底层尚未回读时为 0
   double motor_pos[3] = {0.0, 0.0, 0.0};     // 电机计数   ——同上
   double joint_theta[3] = {0.0, 0.0, 0.0};   // 关节角（度）——同上

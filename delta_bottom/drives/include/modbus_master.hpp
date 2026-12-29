@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <vector>
+#include <chrono>
 
 #include "serial_port.hpp"
 
@@ -40,6 +41,13 @@ public:
     int writeRegisterRc(uint8_t addr, uint16_t reg, uint16_t val);
     int writeRegistersRc(uint8_t addr, uint16_t start, uint16_t count, const uint16_t* vals);
 
+    // 仅由独占该主站的通信线程在事务返回后读取。
+    struct Timing {
+        double gap_ms = 0;  // 请求间隔限速等待
+        double tx_ms = 0;   // write + tcdrain
+    };
+    Timing lastTiming() const { return timing_; }
+
     // 超时参数（默认值，可按实测调整）
     int resp_timeout_ms = 50;   // 等首字节
     int byte_timeout_ms = 5;    // 帧内字节间隔
@@ -54,6 +62,8 @@ private:
     int readRegisters_(uint8_t addr, uint8_t func, uint16_t start, uint16_t count, uint16_t* out);
 
     SerialPort& port_;
+    Timing timing_{};
+    std::chrono::steady_clock::time_point next_request_{};
     // 上一次事务是否异常收尾（可能留下未读完的字节）——只有这种情况才在发帧前等总线静默，
     // 正常路径不额外等待，避免把 200Hz 周期预算吃掉。
     bool need_drain_ = false;

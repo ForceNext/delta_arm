@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Delta / 机械臂控制台</title>
+<link href="ui.css" rel="stylesheet">
+</head>
+<body>
+<header><div class="wrap bar">
+<div class="brand"><svg viewBox="0 0 44 42" width="40" fill="none" stroke="currentColor" stroke-width="4"><path d="M21 4 40 36H4Z" stroke-linejoin="round"/><path d="m11 36 11-19 11 19M15 29h14"/></svg><b>DELTA</b><span>机械臂控制台</span></div>
+<div class="lights"><strong id="env">连接中</strong><span id="link">等待数据</span></div>
+<button id="stop"><i></i> 停止下发 <kbd>Esc</kbd></button>
+</div></header>
+<main class="wrap">
+<div id="banner" role="status">控制默认锁定，正在读取设备状态</div>
+<div class="layout">
+<section class="visual">
+<div class="top"><h2>末端位置 <small>mm</small></h2><div class="select"><button id="iso" class="chosen">立体</button><button id="plan">俯视</button></div></div>
+<div class="metrics" id="metrics"></div>
+<div class="scene"><canvas id="arm"></canvas><span class="tag" id="tag">等待位置</span></div>
+<div class="legend"><span><i></i>反馈轨迹</span><span><i class="outline"></i>预设目标</span><button id="clear">清除轨迹</button></div>
+</section>
+<section class="controls">
+<div class="top"><h2>运动控制</h2><button id="unlock">解锁控制</button></div>
+<div class="tabs"><button class="chosen" id="jogTab">连续点动</button><button id="targetTab">坐标定位</button></div>
+<div id="jog">
+<div class="hint">按住移动，松开停发 · Z 正方向向下</div>
+<div class="pad">
+<button data-j="1,1">Y ＋</button><button data-j="2,-1">Z − ↑</button>
+<button data-j="0,-1">X −</button><div class="origin">✛</div><button data-j="0,1">X ＋</button>
+<button data-j="1,-1">Y −</button><button data-j="2,1">Z ＋ ↓</button>
+</div>
+</div>
+<div id="target" hidden>
+<div class="hint">工作半径 ≤ 150 mm · Z 范围 138 至 300 mm</div>
+<div class="fields"><label>X<input id="x" type="number" value="0" step="0.1" min="-150" max="150"></label><label>Y<input id="y" type="number" value="0" step="0.1" min="-150" max="150"></label><label>Z<input id="z" type="number" value="250" step="0.1" min="138" max="300"></label></div>
+<div class="presets"><button id="here">填入当前位置</button><button id="home">填入中心点</button></div>
+<button id="move">按住前往目标 · 松开停发</button>
+</div>
+<div class="speed"><label for="speed">末端速度</label><output id="v">10 mm/s</output></div>
+<input type="range" id="speed" min="1" max="30" value="10">
+<div class="bounds"><span>1 mm/s</span><span>30 mm/s</span></div>
+<div id="msg" role="alert">请先解锁控制</div>
+</section>
+</div>
+<section class="telemetry">
+<div class="top"><h2>关节反馈</h2><div class="stats">主循环 <b id="hz">—</b> &nbsp; 写入 <b id="writes">—</b> &nbsp; 采样 <b id="reads">—</b> &nbsp; 反馈年龄 <b id="age">—</b></div></div>
+<div class="lower"><div class="scroll">
+<table><thead><tr><th>轴 / 端口</th><th>指令 °</th><th>反馈 °</th><th>偏差 °</th><th>电机计数</th></tr></thead><tbody id="axes"></tbody></table>
+</div><div class="plot"><div>实测关节角 <small>°</small><span>最近 10 秒</span></div><canvas id="chart"></canvas></div></div>
+</section>
+<footer>本地控制 · 软件停发无法撤销已发出的指令，需要紧急停机时请使用硬件急停。</footer>
+</main>
+<script src="ui.js"></script>
+</body></html>

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
 
 namespace {
 
@@ -88,10 +89,19 @@ int ModbusMaster::transact_(const std::vector<uint8_t>& req, uint8_t addr, uint8
         port_.waitIdle(idle_gap_ms, std::max(20, idle_gap_ms * 4));
         need_drain_ = false;
     }
+    // 每个主站独立限速：同一电机两次请求起点至少相隔 2 ms，应答耗时计入。
+    using Clock = std::chrono::steady_clock;
+    using Ms = std::chrono::duration<double, std::milli>;
+    const auto before_gap = Clock::now();
+    std::this_thread::sleep_until(next_request_);
+    timing_.gap_ms = Ms(Clock::now() - before_gap).count();
     port_.flushInput();
+    const auto tx_start = Clock::now();
+    next_request_ = tx_start + std::chrono::milliseconds(2);
 
     port_.write(req);                   // 内部 tcdrain，保证发完再等应答
 
+    timing_.tx_ms = Ms(Clock::now() - tx_start).count();
     uint8_t buf[256];
     if (exp_len < 5 || exp_len > sizeof(buf)) return MB_RC_TIMEOUT;
 
@@ -159,6 +169,9 @@ int ModbusMaster::transact_(const std::vector<uint8_t>& req, uint8_t addr, uint8
             continue;
         }
 
+        // 位置写入确认还必须匹配起始寄存器和数量。
+        if (func == 0x10 && !std::equal(req.begin() + 2, req.begin() + 6, buf + 2))
+            return bail(MB_RC_BADADDR);
         if (rsp) rsp->assign(buf + 1, buf + (exp_len - 2));  // 去 addr 与 CRC，留 func+数据区
         return MB_RC_OK;
     }

@@ -96,17 +96,20 @@ def read_from_shm():
     data = sa.ArmSharedData.from_buffer(mm)
     if not bottom_alive(data):
         return None
-    sa.sem_p(semid)
-    counts = [int(data.status.motor_pos[i]) for i in range(3)]
-    online = [bool(data.status.online[i]) for i in range(3)]
-    seq = data.status.seq
-    measured = bool(data.status.state & 0x02)
-    sa.sem_v(semid)
-    if not measured:
-        print("[提示] 底层在运行，但它还没有实现回读实测值（state bit1=0），"
-              "共享内存里的角度/计数都是 0、不可用。\n"
-              "       要看真实角度：先停掉底层，本脚本会改为直连串口读取。", file=sys.stderr)
-    return counts, online, f"共享内存（底层运行中，status.seq={seq}）"
+    # 写读跨拍时 bit1 只在新样本发布时置位，等待完整样本，避免采集旧值。
+    deadline = time.monotonic() + 0.2
+    while time.monotonic() < deadline:
+        sa.sem_p(semid)
+        try:
+            status = sa.ArmStatus.from_buffer_copy(data.status)
+        finally:
+            sa.sem_v(semid)
+        if status.state & 0x02:
+            counts = [int(v) for v in status.motor_pos]
+            online = [bool(v) for v in status.online]
+            return counts, online, f"共享内存（实测，status.seq={status.seq}）"
+        time.sleep(0.001)
+    raise TimeoutError("底层运行中，未收到完整三轴位置反馈。请检查运行模式和通信状态。")
 
 
 # ---------------------------------------------------------------------------
@@ -190,7 +193,11 @@ def main():
     jdir = load_dir()
     joff = load_offset()
 
-    res = read_from_shm()
+    try:
+        res = read_from_shm()
+    except TimeoutError as e:
+        print(e, file=sys.stderr)
+        return 1
     if res is None:
         res = read_from_serial(dev=args.dev)
     counts, online, source = res

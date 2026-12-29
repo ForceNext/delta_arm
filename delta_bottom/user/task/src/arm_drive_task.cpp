@@ -1,5 +1,6 @@
 #include "arm_drive_task.hpp"
 #include <cmath>
+#include <algorithm>
 
 // 下发速度/加减速来自 hardware_config.yaml：
 //   motors[].speed_rpm（0~6000 RPM，电机轴）、motors[].accel（0~200 档位，200 = 最猛，0 = 直接启动）
@@ -18,6 +19,10 @@ ArmDriveTask::ArmDriveTask(PeriodicTaskManager* taskManager, float period, std::
     const auto serial = YAML::LoadFile(hw_cfg_)["serial"];
     const auto paths = serial["ports"].as<std::vector<std::string>>();
     const int baud = serial["baudrate"].as<int>();
+    if (serial["read_every_n_writes"])
+        read_every_n_writes_ = serial["read_every_n_writes"].as<int>();
+    if (read_every_n_writes_ < 1)
+        throw std::runtime_error("serial.read_every_n_writes 必须为正整数");
     if (paths.size() != 3 || paths[0] == paths[1] || paths[1] == paths[2] || paths[0] == paths[2])
         throw std::runtime_error("serial.ports 需要三个不同的串口");
     for (int i = 0; i < 3; ++i) {
@@ -42,31 +47,74 @@ ArmDriveTask::ArmDriveTask(PeriodicTaskManager* taskManager, float period, std::
     }
 }
 
+// 每批只在主线程累计一次，通信线程不打印、不分配统计缓冲区。
+void ArmDriveTask::recordBatch(Clock::time_point collected)
+{
+    using Ms = std::chrono::duration<double, std::milli>;
+    const auto* last = std::max_element(samples_, samples_ + 3,
+        [](const AxisSample& a, const AxisSample& b) { return a.finished < b.finished; });
+    const double elapsed = Ms(last->finished - dispatched_).count();
+    stats_.batch.add(elapsed);
+    stats_.poll.add(Ms(collected - last->finished).count());
+    stats_.within_4ms += elapsed <= 4.0;
+    for (int i = 0; i < 3; ++i) {
+        const auto& s = samples_[i];
+        auto& a = stats_.axes[i];
+        a.wake.add(Ms(s.started - dispatched_).count());
+        a.write.add(Ms(s.written - s.started).count());
+        if (read_this_batch_) {
+            a.read.add(Ms(s.finished - s.written).count());
+            a.read_gap += s.read.gap_ms;
+            a.read_tx += s.read.tx_ms;
+        }
+        a.sync.add(Ms(last->finished - s.finished).count());
+        a.write_gap += s.write.gap_ms;
+        a.write_tx += s.write.tx_ms;
+        a.slowest += &s == last;
+    }
+}
+
 void ArmDriveTask::print_loop_rate()
 {
-    loop_counter_++;
-
-    if (loop_counter_ == 1) {
-        time_start_sec_ = time_ctrl.getSeconds();
-        return;
+    if (++loop_counter_ < 1000) return;
+    const double seconds = time_ctrl.getSeconds();
+    printf_color(PrintColor::Green,
+                 "[DriveTask] 主循环 %.2f Hz，三轴写入 %.2f Hz（%u 批），回读 %.2f Hz（%u 批）\n",
+                 loop_counter_ / seconds, stats_.writes / seconds, stats_.writes,
+                 stats_.reads / seconds, stats_.reads);
+    const double n = stats_.completed;
+    const auto readMean = [this](double total) {
+        return stats_.reads ? total / stats_.reads : 0.0;
+    };
+    if (n > 0) {
+        printf("[Timing ms 平均/峰值] 整批 %.3f/%.3f 收尾等主循环 %.3f/%.3f "
+               "4ms内 %.1f%% 忙跳拍 %u 失败 %u\n",
+               stats_.batch.sum/n, stats_.batch.peak, stats_.poll.sum/n, stats_.poll.peak,
+               100.0*stats_.within_4ms/n, stats_.busy_ticks, stats_.failures);
+        for (int i = 0; i < 3; ++i) {
+            const auto& a = stats_.axes[i];
+            printf("[轴%d ms] 唤醒 %.3f/%.3f 写 %.3f/%.3f 读 %.3f/%.3f 等其他轴 %.3f/%.3f "
+                   "末位 %u 批 | 写/读限速均值 %.3f/%.3f 发送均值 %.3f/%.3f\n",
+                   i+1, a.wake.sum/n, a.wake.peak, a.write.sum/n, a.write.peak,
+                   readMean(a.read.sum), a.read.peak, a.sync.sum/n, a.sync.peak, a.slowest,
+                   a.write_gap/n, readMean(a.read_gap), a.write_tx/n, readMean(a.read_tx));
+        }
+    } else if (stats_.failures) {
+        printf("[Timing] 无成功写读，失败 %u 批，忙跳拍 %u\n", stats_.failures, stats_.busy_ticks);
     }
-    if (loop_counter_ >= 1000) {
-        double now = time_ctrl.getSeconds();
-        double duration = now - time_start_sec_;
-        double hz = 1000.0 / duration;
-
-        printf_color(PrintColor::Green, "[DriveTask] 1000 loops: %.6f s  ->  %.2f Hz\n",
-                     duration, hz);
-
-        loop_counter_ = 0;
-    }
+    stats_ = {};
+    loop_counter_ = 0;
+    time_ctrl.start();
 }
 
 void ArmDriveTask::init()
 {
     // 周期统计
     loop_counter_ = 0;
-    time_start_sec_ = 0.0;
+    writes_since_read_ = 0;
+    read_this_batch_ = false;
+    stats_ = {};
+    feedback_ = {};
     time_ctrl.start();
     cycle_ = 0;
     drives_ready_ = false;
@@ -74,6 +122,7 @@ void ArmDriveTask::init()
     generation_ = remaining_ = 0;
     next_ = Job::Probe;
     retry_at_ = {};
+    next_idle_read_ = {};
     for (int i = 0; i < 3; ++i) {
         clamp_state_[i] = 0;
         MotorMapping::setOnline(i + 1, false);
@@ -110,11 +159,14 @@ void ArmDriveTask::worker(int i)
         if (stopping_) return;
         seen = generation_;
         const Job job = job_;
+        const bool read_position = read_this_batch_;
         const uint32_t target = targets_[i];
         lock.unlock();
 
         // 串口收发期间不持锁，允许三路同时等待各自的应答。
         int rc = MB_RC_OK;
+        int32_t position = 0;
+        bool read_failed = false;
         switch (job) {
         case Job::Probe:
             rc = MotorMapping::probeMotorRc(master, id);
@@ -125,15 +177,33 @@ void ArmDriveTask::worker(int i)
         case Job::Enable:
             if (!MotorMapping::setMotorEnable(master, id, true)) rc = MB_RC_TIMEOUT;
             break;
-        case Job::Move:
+        case Job::IdleRead:
+            rc = MotorMapping::readMotorPosRc(master, id, position);
+            break;
+        case Job::Move: {
+            auto& sample = samples_[i];
+            sample.started = Clock::now();
             rc = MotorMapping::moveAbsoluteRc(master, id, target, 0,
                                               MotorMapping::motorAccel(i),
                                               MotorMapping::motorSpeed(i));
+            sample.written = Clock::now();
+            sample.write = master.lastTiming();
+            sample.finished = sample.written;
+            // 采样批次在本轴确认写入后直接读位置，其他批次到此结束。
+            if (read_position && rc == MB_RC_OK) {
+                rc = MotorMapping::readMotorPosRc(master, id, position);
+                sample.finished = Clock::now();
+                sample.read = master.lastTiming();
+                read_failed = rc != MB_RC_OK;
+            }
             break;
+        }
         }
 
         lock.lock();
         results_[i] = rc;
+        positions_[i] = position;
+        read_failed_[i] = read_failed;
         --remaining_;
     }
 }
@@ -141,21 +211,33 @@ void ArmDriveTask::worker(int i)
 // 三路全部完成后，仅主线程更新在线标记和下一个阶段。
 void ArmDriveTask::finishBatch()
 {
+    const auto collected = Clock::now();
     in_flight_ = false;
     bool ok = true;
+    bool all_written = true;
     for (int i = 0; i < 3; ++i) {
         const bool success = results_[i] == MB_RC_OK;
         MotorMapping::setOnline(i + 1, success);
-        if (!success && job_ != Job::Probe) {
+        if (!success && job_ != Job::Probe && job_ != Job::IdleRead) {
             printf_color(PrintColor::Red, "[DriveTask] 电机 %d %s失败：%s\n", i + 1,
-                         job_ == Job::Move ? "下发" : (job_ == Job::Init ? "初始化" : "使能"),
+                         job_ == Job::Move ? (read_failed_[i] ? "位置回读" : "下发")
+                                           : (job_ == Job::Init ? "初始化" : "使能"),
                          job_ == Job::Move ? modbusRcName(results_[i]) : "未确认成功");
         }
         ok &= success;
+        all_written &= success || read_failed_[i];
+    }
+    // 回读失败时，已获三轴确认的写入仍计入写入频率。
+    if (job_ == Job::Move && all_written) {
+        ++stats_.writes;
+        ++feedback_.write_batches;
     }
     if (!ok) {
+        // 空闲读取失败时仅重试读取，不为监控反复初始化或使能。
+        if (job_ == Job::IdleRead) return;
         drives_ready_ = false;
         if (job_ == Job::Move) {
+            ++stats_.failures;
             fault_ = true;
             printf_color(PrintColor::Red, "[DriveTask] 三轴暂停下发，通信恢复后请先切换到 mode=0\n");
         }
@@ -167,11 +249,31 @@ void ArmDriveTask::finishBatch()
     case Job::Probe: next_ = Job::Init; break;
     case Job::Init: next_ = Job::Enable; break;
     case Job::Enable:
+        writes_since_read_ = 0;
         drives_ready_ = true;
         next_ = Job::Move;
-        printf_color(PrintColor::Green, "[DriveTask] 三轴已就绪\n");
+        printf_color(PrintColor::Green, "[DriveTask] 三轴已就绪，每 %d 批写入回读一次\n", read_every_n_writes_);
         break;
-    case Job::Move: break;
+    case Job::Move:
+        recordBatch(collected);
+        ++stats_.completed;
+        if (!read_this_batch_) {
+            ++writes_since_read_;
+            break;
+        }
+        writes_since_read_ = 0;
+        ++stats_.reads;
+        [[fallthrough]];
+    case Job::IdleRead:
+        for (int i = 0; i < 3; ++i) {
+            feedback_.motor_pos[i] = positions_[i];
+            feedback_.theta[i] = MotorMapping::motorPosToAngle(positions_[i]);
+            feedback_.joint_theta[i] = MotorMapping::jointOffset(i)
+                + MotorMapping::jointDir(i) * feedback_.theta[i] / MotorMapping::gearRatio(i);
+        }
+        ++feedback_.read_batches;
+        feedback_.state = 0x02;
+        break;
     }
 }
 
@@ -218,17 +320,18 @@ bool ArmDriveTask::prepareTarget(int i, double req)
 
 void ArmDriveTask::publishStatus(bool active)
 {
-    ArmStatus st{};
+    ArmStatus st = feedback_;
+    feedback_.state = 0;  // bit1 只在发布新三轴样本的这一拍有效
     st.seq = cycle_++;
-    st.state = active ? 0x01 : 0x00;
+    if (active) st.state |= 0x01;
     for (int i = 0; i < 3; ++i)
         st.online[i] = MotorMapping::isOnline(i + 1);
     shm_.writeStatus(st);
+    if (!stopping_) print_loop_rate();
 }
 
 void ArmDriveTask::run()
 {
-    print_loop_rate();
     ArmCommand cmd{};
     shm_.readCommand(cmd);
     bool busy;
@@ -238,11 +341,18 @@ void ArmDriveTask::run()
     }
     // remaining_ == 0 时所有工作线程都在等下一代，结果与目标可独占访问。
     if (busy) {
+        if (job_ == Job::Move && cmd.mode == 1) ++stats_.busy_ticks;
         publishStatus(drives_ready_ && cmd.mode == 1);
         return;
     }
     if (in_flight_) finishBatch();
 
+    // 空闲监测发现掉线时，重新探测三轴后才允许恢复运动。
+    if (next_ == Job::Move && cmd.mode == 1 && !MotorMapping::allOnline()) {
+        fault_ = true;
+        drives_ready_ = false;
+        next_ = Job::Probe;
+    }
     if (fault_ && next_ == Job::Init) {
         // 故障期间只读探测，禁止旧的 mode=1 自动重新触发运动。
         if (cmd.mode == 0) {
@@ -252,7 +362,9 @@ void ArmDriveTask::run()
             retry_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
         }
     }
-    bool send = std::chrono::steady_clock::now() >= retry_at_;
+    const auto now = Clock::now();
+    const bool idle_read = next_ == Job::Move && cmd.mode == 0 && now >= next_idle_read_;
+    bool send = now >= retry_at_;
     if (next_ == Job::Move) {
         send = cmd.mode == 1;
         if (send) {
@@ -260,12 +372,15 @@ void ArmDriveTask::run()
                 send &= prepareTarget(i, cmd.theta[i]);
         }
     }
-    if (send) {
+    if (idle_read || send) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            job_ = next_;
+            job_ = idle_read ? Job::IdleRead : next_;
+            next_idle_read_ = now + std::chrono::milliseconds(100);
+            read_this_batch_ = job_ == Job::Move && writes_since_read_ == read_every_n_writes_ - 1;
             in_flight_ = true;
             remaining_ = 3;
+            dispatched_ = Clock::now();
             ++generation_;
         }
         wake_.notify_all();

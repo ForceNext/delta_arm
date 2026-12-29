@@ -1,24 +1,25 @@
 serial:
   ports: ["/dev/ttyACM0", "/dev/ttyACM1", "/dev/ttyACM2"]  # 按地址 1、2、3 排列
   baudrate: 256000
+  read_every_n_writes: 5  # 每 N 批位置指令回读一次，1 表示每批回读
 
 motors:
   - addr: 1
     name: "motor_1"
     speed_rpm: 50
-    accel: 5
+    accel: 120
     microstep: 16
 
   - addr: 2
     name: "motor_2"
     speed_rpm: 50
-    accel: 5
+    accel: 120
     microstep: 16
 
   - addr: 3
     name: "motor_3"
     speed_rpm: 50
-    accel: 5
+    accel: 120
     microstep: 16
 
 joint:

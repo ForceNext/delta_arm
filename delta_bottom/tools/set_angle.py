@@ -65,6 +65,8 @@ class ArmStatus(ctypes.Structure):
         ("seq",         ctypes.c_uint64),
         ("state",       ctypes.c_uint8),       # bit0=运行 bit1=实测
         ("online",      ctypes.c_uint8 * 3),
+        ("write_batches", ctypes.c_uint16),
+        ("read_batches", ctypes.c_uint16),
         ("theta",       ctypes.c_double * 3),  # 电机角（度，已乘减速比）
         ("motor_pos",   ctypes.c_double * 3),  # 电机位置（计数）
         ("joint_theta", ctypes.c_double * 3),  # 实测关节角（度）
@@ -260,8 +262,9 @@ def main():
     print(f"已发布角度 (°) = ({t1:.3f}, {t2:.3f}, {t3:.3f})   mode=1")
     print(f"  底层 state=0x{state:02X} (运行={state & 1}, 实测={1 if state & 2 else 0})  "
           f"online={online}  回读 seq={bottom_seq}")
-    print(f"  实测关节角(°) = ({jt[0]:.3f}, {jt[1]:.3f}, {jt[2]:.3f})")
-    print(f"  实测计数      = ({mp[0]:.0f}, {mp[1]:.0f}, {mp[2]:.0f})")
+    if state & 0x02:
+        print(f"  实测关节角(°) = ({jt[0]:.3f}, {jt[1]:.3f}, {jt[2]:.3f})")
+        print(f"  实测计数      = ({mp[0]:.0f}, {mp[1]:.0f}, {mp[2]:.0f})")
 
 
 if __name__ == "__main__":
